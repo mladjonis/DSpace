@@ -1,0 +1,69 @@
+# ONLY FOR TEMPLATE USE! CREATE .env file at same level as this file
+
+OPENAI_API_KEY=your_openai_api_key_here
+OPENAI_MODEL=your_openai_model_for_generating_response
+OPENAI_EMBEDDING_MODEL=your_openai_model_for_embedding
+
+# set to 'true' to use Sentence Transformers, 'false' to use OpenAI
+USE_SENTENCE_TRANSFORMERS=true
+SENTENCE_TRANSFORMER_MODEL=your_sentence_transformers_model_for_generating_response
+
+SOLR_URL=http://localhost:8983/solr
+SOLR_COLLECTION=search
+# if there is a better way to get all fields change this and its referencing code
+SOLR_GET_ALL_FIELDS=admin/luke
+
+# use QDRANT_PATH and QDRANT_IN_MEMORY only if running for some separate tests, otherwise use docker to spin up instance
+QDRANT_PATH=./qdrant_storage
+QDRANT_IN_MEMORY=false
+
+QDRANT_HOST=localhost
+QDRANT_PORT=6333
+
+QDRANT_COLLECTION=dspace_documents
+
+FLASK_PORT=5001
+FLASK_HOST=0.0.0.0
+FLASK_DEBUG=True
+
+MAX_RETRIEVED_DOCS=5
+TEMPERATURE=0.7
+
+# additional feature to use also metadata filtering not only semantic search, requires OpenAI for query analysis
+ENABLE_METADATA_FILTERING=true
+
+ENABLE_CHUNKING=true
+
+CHUNK_SIZE_OPENAI=6000
+
+CHUNK_SIZE_SENTENCE_TRANSFORMERS=1500
+
+CHUNK_OVERLAP_PERCENTAGE=0.1
+
+MIN_CHUNK_SIZE=50
+
+# if document is chunked and matched in search retrieve full document for better response generation
+RETRIEVE_FULL_DOCUMENT=true
+
+# options: 'combined' or 'field_list'
+# 'combined': extract all text fields and combine them
+# 'field_list': extract only specific fields defined in EXTRACTION_FIELD_LIST
+CONTENT_EXTRACTION_STRATEGY=field_list
+
+EXTRACTION_FIELD_LIST=dc.title,dc.description.abstract,fulltext,dc.subject
+
+META_DATA_FIELD_LIST=dc.title,dc.description.abstract,dc.subject
+
+FIELD_SEMANTIC_MAPPING=dc.title:Title,dc.description.abstract:Abstract,fulltext:Full Text,dc.subject:Subjects,author:Authors,dc.contributor:Contributors,dc.date.issued_dt:Publication Date,dc.description:Description,dc.publisher:Publisher
+
+DEFAULT_PAGE_SIZE=10
+MAX_PAGE_SIZE=50
+
+MAX_CONTEXT_TOKENS=6000
+
+# adjust per model and per needs
+MIN_SIMILARITY_SCORE_OPENAI=0.35
+
+# adjust per model and per needs
+MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS=0.25
+

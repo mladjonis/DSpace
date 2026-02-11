@@ -510,6 +510,10 @@
         </dependency>
         <dependency>
             <groupId>org.dspace</groupId>
+            <artifactId>dspace-rag-chatbot</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.dspace</groupId>
             <artifactId>dspace-saml2</artifactId>
         </dependency>
         <dependency>

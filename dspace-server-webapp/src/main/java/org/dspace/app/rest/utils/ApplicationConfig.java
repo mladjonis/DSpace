@@ -38,7 +38,8 @@ import org.springframework.context.annotation.Configuration;
     "org.dspace.iiif",
     "org.dspace.app.iiif",
     "org.dspace.app.ldn",
-    "org.dspace.app.scheduler"
+    "org.dspace.app.scheduler",
+    "org.dspace.rag"
 })
 public class ApplicationConfig {
     // Allowed CORS origins ("Access-Control-Allow-Origin" header)
