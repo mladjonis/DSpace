@@ -135,5 +135,34 @@ class SolrService:
         
         return metadata
     
+    def keyword_search(self, query: str, num_results: int = 30, query_fields: Optional[str] = None) -> List[Dict[str, Any]]:
+        try:
+            search_params = {
+                'rows': num_results,
+                'fl': 'search.uniqueid,search.resourceid,score',
+            }
+            
+            if query_fields:
+                search_params['defType'] = 'edismax'
+                search_params['qf'] = query_fields
+            
+            results = self.solr.search(query, **search_params)
+            
+            bm25_results = []
+            for doc in results.docs:
+                doc_id = str(doc.get('search.uniqueid', ''))
+                score = float(doc.get('score', 0.0))
+                if doc_id:
+                    bm25_results.append({
+                        'doc_id': doc_id,
+                        'score': score
+                    })
+            
+            print(f"BM25 keyword search returned {len(bm25_results)} results")
+            return bm25_results
+        except Exception as e:
+            print(f"Error performing BM25 keyword search: {e}")
+            return []
+    
     def get_document_id(self, document: Dict[str, Any]) -> Optional[str]:
         return str(document['search.uniqueid'])

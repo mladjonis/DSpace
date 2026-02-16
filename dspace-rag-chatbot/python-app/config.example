@@ -67,3 +67,10 @@ MIN_SIMILARITY_SCORE_OPENAI=0.35
 # adjust per model and per needs
 MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS=0.25
 
+# Hybrid search (BM25 + Vector with Reciprocal Rank Fusion)
+ENABLE_HYBRID_SEARCH=true
+HYBRID_VECTOR_RESULTS=30
+HYBRID_BM25_RESULTS=30
+RRF_K=20
+SOLR_BM25_QUERY_FIELDS=dc.title^3 dc.description.abstract^2 fulltext dc.subject^2 author^2
+

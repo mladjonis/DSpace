@@ -39,6 +39,12 @@ class RAGService:
             self.embedding_service = self.openai_service
             print(f"Using OpenAI for embeddings: {Config.OPENAI_EMBEDDING_MODEL}")
         
+        self.enable_hybrid_search = Config.ENABLE_HYBRID_SEARCH
+        if self.enable_hybrid_search:
+            print(f"Hybrid search enabled (BM25 + Vector with RRF, k={Config.RRF_K})")
+        else:
+            print("Hybrid search disabled (vector-only)")
+        
         self.extraction_strategy = Config.CONTENT_EXTRACTION_STRATEGY
         self.extraction_field_list = Config.EXTRACTION_FIELD_LIST
         print(f"Using content extraction strategy: {self.extraction_strategy}")
@@ -412,6 +418,140 @@ class RAGService:
         
         return aggregated_docs
     
+    def _hybrid_search(
+        self,
+        query_embedding: List[float],
+        user_query: str,
+        n_results: int,
+        offset: int = 0,
+        score_threshold: Optional[float] = None,
+        metadata_filters: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        vector_results = self.vector_db_service.query(
+            query_embedding=query_embedding,
+            n_results=Config.HYBRID_VECTOR_RESULTS,
+            offset=0
+            score_threshold=score_threshold,
+            metadata_filters=metadata_filters
+        )
+        
+        bm25_results = self.solr_service.keyword_search(
+            query=user_query,
+            num_results=Config.HYBRID_BM25_RESULTS,
+            query_fields=Config.SOLR_BM25_QUERY_FIELDS
+        )
+        
+        print(f"Hybrid search: {len(vector_results['documents'])} vector chunks, "
+              f"{len(bm25_results)} BM25 docs")
+        
+        if not bm25_results:
+            print("BM25 returned no results, using vector-only results")
+            start = offset
+            end = offset + n_results
+            return {
+                'documents': vector_results['documents'][start:end],
+                'similarity_scores': vector_results['similarity_scores'][start:end],
+                'metadatas': vector_results['metadatas'][start:end],
+                'ids': vector_results['ids'][start:end],
+                'offset': offset,
+                'limit': n_results,
+                'total_fetched': min(len(vector_results['documents']) - start, n_results)
+            }
+        
+        if not vector_results['documents']:
+            print("Vector search returned no results, using BM25-only for chunk retrieval")
+        
+        parent_best_vector_score = {}
+        chunk_to_parent = {}
+        parent_to_chunks = {}
+        
+        for i in range(len(vector_results['documents'])):
+            metadata = vector_results['metadatas'][i]
+            solr_id = metadata.get('solr_id', '')
+            parent_id = self._extract_parent_id(metadata, solr_id)
+            
+            chunk_to_parent[i] = parent_id
+            if parent_id not in parent_to_chunks:
+                parent_to_chunks[parent_id] = []
+            parent_to_chunks[parent_id].append(i)
+            
+            score = float(vector_results['similarity_scores'][i])
+            if parent_id not in parent_best_vector_score or score > parent_best_vector_score[parent_id]:
+                parent_best_vector_score[parent_id] = score
+        
+        vector_ranked = sorted(
+            parent_best_vector_score.keys(),
+            key=lambda p: parent_best_vector_score[p],
+            reverse=True
+        )
+        vector_rank_map = {pid: rank for rank, pid in enumerate(vector_ranked, 1)}
+        
+        bm25_rank_map = {r['doc_id']: rank for rank, r in enumerate(bm25_results, 1)}
+        
+        k = Config.RRF_K
+        all_parent_ids = set(vector_rank_map.keys()) | set(bm25_rank_map.keys())
+        
+        doc_rrf_scores = {}
+        for parent_id in all_parent_ids:
+            rrf = 0.0
+            if parent_id in vector_rank_map:
+                rrf += 1.0 / (k + vector_rank_map[parent_id])
+            if parent_id in bm25_rank_map:
+                rrf += 1.0 / (k + bm25_rank_map[parent_id])
+            doc_rrf_scores[parent_id] = rrf
+        
+        sorted_parents = sorted(
+            doc_rrf_scores.keys(),
+            key=lambda p: doc_rrf_scores[p],
+            reverse=True
+        )
+        
+        all_documents = []
+        all_scores = []
+        all_metadatas = []
+        all_ids = []
+        bm25_only_lookups = 0
+        max_bm25_only_lookups = 5
+        
+        for parent_id in sorted_parents:
+            rrf_score = doc_rrf_scores[parent_id]
+            
+            if parent_id in parent_to_chunks:
+                for chunk_idx in parent_to_chunks[parent_id]:
+                    all_documents.append(vector_results['documents'][chunk_idx])
+                    all_scores.append(rrf_score)
+                    all_metadatas.append(vector_results['metadatas'][chunk_idx])
+                    all_ids.append(vector_results['ids'][chunk_idx])
+            elif bm25_only_lookups < max_bm25_only_lookups:
+                bm25_only_lookups += 1
+                qdrant_chunks = self.vector_db_service.get_chunks_by_parent_id(parent_id)
+                if qdrant_chunks:
+                    for chunk in qdrant_chunks[:2]:
+                        all_documents.append(chunk['document'])
+                        all_scores.append(rrf_score)
+                        all_metadatas.append(chunk['metadata'])
+                        all_ids.append(chunk['id'])
+                else:
+                    chunk_data = self.vector_db_service.get_by_solr_id(parent_id)
+                    if chunk_data:
+                        all_documents.append(chunk_data['document'])
+                        all_scores.append(rrf_score)
+                        all_metadatas.append(chunk_data['metadata'])
+                        all_ids.append(chunk_data['id'])
+        
+        start = offset
+        end = offset + n_results
+        
+        return {
+            'documents': all_documents[start:end],
+            'similarity_scores': all_scores[start:end],
+            'metadatas': all_metadatas[start:end],
+            'ids': all_ids[start:end],
+            'offset': offset,
+            'limit': n_results,
+            'total_fetched': len(all_documents[start:end])
+        }
+    
     def query(self, user_query: str, page: int = 1, page_size: Optional[int] = None) -> Dict[str, Any]:
         if page_size is None:
             page_size = Config.DEFAULT_PAGE_SIZE
@@ -472,13 +612,23 @@ class RAGService:
             else:
                 effective_score_threshold = min_similarity
             
-            search_results = self.vector_db_service.query(
-                query_embedding=query_embedding,
-                n_results=page_size,
-                offset=offset,
-                score_threshold=effective_score_threshold,
-                metadata_filters=metadata_filters
-            )
+            if self.enable_hybrid_search:
+                search_results = self._hybrid_search(
+                    query_embedding=query_embedding,
+                    user_query=semantic_query,
+                    n_results=page_size,
+                    offset=offset,
+                    score_threshold=effective_score_threshold,
+                    metadata_filters=metadata_filters
+                )
+            else:
+                search_results = self.vector_db_service.query(
+                    query_embedding=query_embedding,
+                    n_results=page_size,
+                    offset=offset,
+                    score_threshold=effective_score_threshold,
+                    metadata_filters=metadata_filters
+                )
         
         if not search_results['documents']:
             response_data = {

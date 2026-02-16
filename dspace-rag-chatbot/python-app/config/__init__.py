@@ -26,7 +26,7 @@ class Config:
     FLASK_DEBUG = os.getenv('FLASK_DEBUG', 'False').lower() == 'true'
     
     MAX_RETRIEVED_DOCS = int(os.getenv('MAX_RETRIEVED_DOCS', 10))
-    TEMPERATURE = float(os.getenv('TEMPERATURE', 0.7))
+    TEMPERATURE = float(os.getenv('TEMPERATURE', 0.3))
     
     ENABLE_METADATA_FILTERING = os.getenv('ENABLE_METADATA_FILTERING', 'true').lower() == 'true'
     
@@ -40,6 +40,15 @@ class Config:
     MIN_CHUNK_SIZE = int(os.getenv('MIN_CHUNK_SIZE', 50))
     
     RETRIEVE_FULL_DOCUMENT = os.getenv('RETRIEVE_FULL_DOCUMENT', 'true').lower() == 'true'
+    
+    ENABLE_HYBRID_SEARCH = os.getenv('ENABLE_HYBRID_SEARCH', 'true').lower() == 'true'
+    HYBRID_VECTOR_RESULTS = int(os.getenv('HYBRID_VECTOR_RESULTS', 30))
+    HYBRID_BM25_RESULTS = int(os.getenv('HYBRID_BM25_RESULTS', 30))
+    RRF_K = int(os.getenv('RRF_K', 20))
+    SOLR_BM25_QUERY_FIELDS = os.getenv(
+        'SOLR_BM25_QUERY_FIELDS',
+        'dc.title^3 dc.description.abstract^2 fulltext dc.subject^2 author^2'
+    )
 
     CONTENT_EXTRACTION_STRATEGY = os.getenv('CONTENT_EXTRACTION_STRATEGY', 'field_list')
     
