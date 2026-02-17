@@ -4,6 +4,7 @@ from services.vector_db_service import VectorDBService
 from services.openai_service import OpenAIService
 from services.chunking_service import ChunkingService
 from services.query_analysis_service import QueryAnalysisService
+from services.cache_service import CacheService
 from config import Config
 
 
@@ -15,9 +16,11 @@ class RAGService:
         self.chunking_service = ChunkingService()
         self.max_retrieved_docs = Config.MAX_RETRIEVED_DOCS
         
+        self.cache_service = CacheService()
+        
         self.enable_metadata_filtering = Config.ENABLE_METADATA_FILTERING
         if self.enable_metadata_filtering:
-            self.query_analysis_service = QueryAnalysisService()
+            self.query_analysis_service = QueryAnalysisService(cache_service=self.cache_service)
             print("Metadata filtering enabled - queries will be analyzed for filter criteria")
         else:
             self.query_analysis_service = None
@@ -578,7 +581,14 @@ class RAGService:
                 print(f"Semantic query: {semantic_query}")
                 print(f"Use semantic ranking: {use_semantic_ranking}")
         
-        query_embedding = self.embedding_service.create_embedding(semantic_query)
+        query_embedding = self.cache_service.get_embedding(semantic_query)
+        if query_embedding:
+            print(f"Embedding cache hit for: {semantic_query[:50]}...")
+        else:
+            query_embedding = self.embedding_service.create_embedding(semantic_query)
+            if query_embedding:
+                self.cache_service.set_embedding(semantic_query, query_embedding)
+        
         if not query_embedding:
             return {
                 'success': False,

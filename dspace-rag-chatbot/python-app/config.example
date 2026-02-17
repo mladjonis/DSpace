@@ -75,3 +75,13 @@ HYBRID_BM25_RESULTS=30
 RRF_K=20
 SOLR_BM25_QUERY_FIELDS=dc.title^3 dc.description.abstract^2 fulltext dc.subject^2 author^2
 
+# Redis caching for query analysis and embeddings
+ENABLE_CACHE=true
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_PASSWORD=None
+# TTL in seconds: 3600 = 1 hour
+CACHE_TTL_QUERY_ANALYSIS=3600
+CACHE_TTL_EMBEDDING=3600
+

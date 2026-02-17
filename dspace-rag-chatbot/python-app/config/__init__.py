@@ -81,6 +81,14 @@ class Config:
     
     MAX_CONTEXT_TOKENS = int(os.getenv('MAX_CONTEXT_TOKENS', 6000))
     
+    ENABLE_CACHE = os.getenv('ENABLE_CACHE', 'true').lower() == 'true'
+    REDIS_HOST = os.getenv('REDIS_HOST', 'localhost')
+    REDIS_PORT = int(os.getenv('REDIS_PORT', 6379))
+    REDIS_DB = int(os.getenv('REDIS_DB', 0))
+    REDIS_PASSWORD = os.getenv('REDIS_PASSWORD', None)
+    CACHE_TTL_QUERY_ANALYSIS = int(os.getenv('CACHE_TTL_QUERY_ANALYSIS', 3600))
+    CACHE_TTL_EMBEDDING = int(os.getenv('CACHE_TTL_EMBEDDING', 3600))
+    
     MIN_SIMILARITY_SCORE_OPENAI = float(os.getenv('MIN_SIMILARITY_SCORE_OPENAI', '0.35'))
     
     MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS = float(os.getenv('MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS', '0.25'))

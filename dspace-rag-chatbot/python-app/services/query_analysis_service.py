@@ -5,8 +5,9 @@ from config import Config
 
 
 class QueryAnalysisService:
-    def __init__(self):
+    def __init__(self, cache_service=None):
         self.openai_service = OpenAIService()
+        self.cache_service = cache_service
         self.available_metadata_fields = Config.META_DATA_FIELD_LIST
         self.field_semantic_mapping = Config.FIELD_SEMANTIC_MAPPING
         
@@ -40,7 +41,13 @@ class QueryAnalysisService:
         
         return "\n".join(schema_parts)
     
-    def analyze_query(self, user_query: str) -> Dict[str, Any]:        
+    def analyze_query(self, user_query: str) -> Dict[str, Any]:
+        if self.cache_service:
+            cached = self.cache_service.get_query_analysis(user_query)
+            if cached is not None:
+                print(f"Query analysis cache hit for: {user_query[:50]}...")
+                return cached
+        
         system_prompt = f"""You are a query analysis assistant for a document repository search system.
 Your task is to analyze user queries and extract metadata filters.
 
@@ -143,7 +150,12 @@ OUTPUT FORMAT (JSON only):
             
             result = json.loads(response.choices[0].message.content)
             
-            return self._validate_and_normalize_result(result, user_query)
+            validated = self._validate_and_normalize_result(result, user_query)
+            
+            if self.cache_service:
+                self.cache_service.set_query_analysis(user_query, validated)
+            
+            return validated
             
         except Exception as e:
             print(f"Error analyzing query: {e}")
