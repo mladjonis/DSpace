@@ -3,6 +3,7 @@
 OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=your_openai_model_for_generating_response
 OPENAI_EMBEDDING_MODEL=your_openai_model_for_embedding
+OPENAI_QUERY_ANALYSIS_MODEL=your_openai_model_for_query_analysis
 
 # set to 'true' to use Sentence Transformers, 'false' to use OpenAI
 USE_SENTENCE_TRANSFORMERS=true

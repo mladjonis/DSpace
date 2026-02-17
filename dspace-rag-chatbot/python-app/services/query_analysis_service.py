@@ -132,7 +132,7 @@ OUTPUT FORMAT (JSON only):
         
         try:
             response = self.openai_service.client.chat.completions.create(
-                model=Config.OPENAI_MODEL,
+                model=Config.OPENAI_QUERY_ANALYSIS_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
