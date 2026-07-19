@@ -1,31 +1,28 @@
-# Web Framework
 flask==3.0.3
 flask-cors==4.0.1
 gunicorn==23.0.0
 
-# AI/ML & Embeddings
 openai>=1.54.0
 sentence-transformers>=3.0.0
 torch>=2.1.0
 transformers>=4.40.0
 huggingface-hub>=0.24.0
+# TODO: for nex stage (RAGAS and eval)
+anthropic>=0.116.0
 
-# Vector Database
+
 qdrant-client==1.11.3
 
-# Text Chunking
 langchain-text-splitters==0.3.2
 
-# Search & Data Processing
 pysolr==3.9.0
 requests==2.32.3
 numpy>=1.26.0,<2.0.0
 
-# Caching
 redis>=5.0.0
 
-# Utilities
 python-dotenv==1.0.1
 python-dateutil>=2.9.0
 tiktoken>=0.8.0
+PyYAML>=6.0
 

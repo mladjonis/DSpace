@@ -1,20 +1,43 @@
-from openai import OpenAI
-from typing import List, Dict, Any, Optional
-from config import Config
+import logging
+from typing import Any, Dict, List, Optional
 import tiktoken
+from openai import OpenAI, OpenAIError
+from config import AppConfig
+import json
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAIService:
-    def __init__(self):
-        self.client = OpenAI(api_key=Config.OPENAI_API_KEY)
-        self.embedding_model = Config.OPENAI_EMBEDDING_MODEL
-        self.chat_model = Config.OPENAI_MODEL
-        self.temperature = Config.TEMPERATURE
-        
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+        self.client = OpenAI(api_key=config.llm.openai_api_key)
+        self.embedding_model = config.llm.openai_embedding_model
+        self.chat_model = config.llm.openai_model
+        self.temperature = config.llm.temperature
+
         try:
             self.encoding = tiktoken.encoding_for_model(self.chat_model)
-        except:
+        except Exception:
             self.encoding = tiktoken.get_encoding("cl100k_base")
+
+        _DIMENSIONS = {
+            "text-embedding-3-small": 1536,
+            "text-embedding-3-large": 3072,
+            "text-embedding-ada-002": 1536,
+        }
+        self.embedding_dimension = _DIMENSIONS.get(self.embedding_model)
+
+    def cache_tag(self) -> str:
+        dim = self.embedding_dimension or "unknown"
+        return f"openai-{self.embedding_model}-{dim}"
+
+    def embedding_info(self) -> dict:
+        return {
+            "source": "openai",
+            "model": self.embedding_model,
+            "dimension": self.embedding_dimension,
+        }
     
     def create_embedding(self, text: str) -> Optional[List[float]]:
         try:
@@ -23,14 +46,17 @@ class OpenAIService:
                 input=text
             )
             return response.data[0].embedding
+        except OpenAIError as e:
+            logger.error("OpenAI embedding request failed: %s", e, exc_info=True)
+            return None
         except Exception as e:
-            print(f"Error creating embedding: {e}")
+            logger.error("Unexpected error creating embedding: %s", e, exc_info=True)
             return None
     
     def create_embeddings_batch(self, texts: List[str]) -> List[Optional[List[float]]]:
-        embeddings = []
+        embeddings: List[Optional[List[float]]] = []
         batch_size = 100
-        
+
         for i in range(0, len(texts), batch_size):
             batch = texts[i:i + batch_size]
             try:
@@ -40,18 +66,20 @@ class OpenAIService:
                 )
                 batch_embeddings = [item.embedding for item in response.data]
                 embeddings.extend(batch_embeddings)
-            except Exception as e:
-                print(f"Error creating embeddings for batch {i}: {e}")
-                # None for failed embeddings to differentiete between successful and failed embeddings
+            except OpenAIError as e:
+                logger.error("OpenAI batch embedding failed at offset %d: %s", i, e, exc_info=True)
                 embeddings.extend([None] * len(batch))
-        
+            except Exception as e:
+                logger.error("Unexpected error in batch embedding at offset %d: %s", i, e, exc_info=True)
+                embeddings.extend([None] * len(batch))
+
         return embeddings
     
     def count_tokens(self, text: str) -> int:
         try:
             return len(self.encoding.encode(text))
         except Exception as e:
-            print(f"Error counting tokens: {e}")
+            logger.warning("Error counting tokens, falling back to char heuristic: %s", e)
             # rough estimate: 1 token ≈ 4 characters
             return len(text) // 4
     
@@ -64,12 +92,12 @@ class OpenAIService:
             truncated_tokens = tokens[:max_tokens]
             return self.encoding.decode(truncated_tokens)
         except Exception as e:
-            print(f"Error truncating text: {e}")
+            logger.warning("Error truncating text, falling back to char slice: %s", e)
             chars_limit = max_tokens * 4
             return text[:chars_limit]
     
-    def chat_completion(self, 
-                       messages: List[Dict[str, str]], 
+    def chat_completion(self,
+                       messages: List[Dict[str, str]],
                        temperature: Optional[float] = None) -> Optional[str]:
         try:
             response = self.client.chat.completions.create(
@@ -78,20 +106,23 @@ class OpenAIService:
                 temperature=temperature if temperature is not None else self.temperature
             )
             return response.choices[0].message.content
+        except OpenAIError as e:
+            logger.error("OpenAI chat completion failed: %s", e, exc_info=True)
+            return None
         except Exception as e:
-            print(f"Error generating chat completion: {e}")
+            logger.error("Unexpected error in chat completion: %s", e, exc_info=True)
             return None
     
-    def generate_rag_response(self, 
-                            query: str, 
+    def generate_rag_response(self,
+                            query: str,
                             context_documents: List[Dict[str, Any]],
                             max_context_tokens: Optional[int] = None,
-                            total_docs_found: Optional[int] = None) -> Optional[str]:
-        from config import Config
-        
+                            total_docs_found: Optional[int] = None):
         if max_context_tokens is None:
-            max_context_tokens = Config.MAX_CONTEXT_TOKENS
-        
+            max_context_tokens = self._config.llm.max_context_tokens
+
+        min_remaining = self._config.indexing.min_remaining_context_tokens
+
         if total_docs_found is None:
             total_docs_found = len(context_documents)
 
@@ -179,7 +210,7 @@ class OpenAIService:
                     
                     if total_tokens + total_doc_tokens > max_context_tokens:
                         remaining_tokens = max_context_tokens - total_tokens - doc_header_tokens - content_prefix_tokens - accumulated_content_tokens - separator_tokens
-                        if remaining_tokens > 100:  # only add if we have meaningful space (100 used also in chunking service)
+                        if remaining_tokens > min_remaining:
                             formatted_chunk = self.truncate_text(formatted_chunk, remaining_tokens)
                             chunk_contents.append(formatted_chunk)
                         break
@@ -196,7 +227,7 @@ class OpenAIService:
             doc_tokens = self.count_tokens(doc_str)
             if total_tokens + doc_tokens > max_context_tokens:
                 remaining_tokens = max_context_tokens - total_tokens
-                if remaining_tokens > 100:  # only add if we have meaningful space (100 used also in chunking service)
+                if remaining_tokens > min_remaining:
                     doc_str = self.truncate_text(doc_str, remaining_tokens)
                     context_parts.append(doc_str)
                     docs_included_in_context += 1
@@ -207,49 +238,91 @@ class OpenAIService:
             docs_included_in_context += 1
         
         context = "\n\n".join(context_parts)
-        
-        system_message = """You are a RAG (Retrieval-Augmented Generation) search assistant for a DSpace repository. Your primary purpose is to search and retrieve documents from the repository.
 
-CRITICAL SEARCH-FIRST BEHAVIOR:
-- When users input simple queries (even single words or short phrases), ALWAYS perform a search and provide results
-- DO NOT explain what the word means or provide general knowledge
-- DO NOT ask clarifying questions unless absolutely necessary
-- ALWAYS answer as if the user is searching for documents related to their query
-- Treat every input as a search query, not a conversation topic
+        base_system_prompt = (
+            "You are a RAG (Retrieval-Augmented Generation) search assistant "
+            "for a DSpace repository. Your primary purpose is to search and "
+            "retrieve documents from the repository.\n\n"
+            "SEARCH-FIRST BEHAVIOR:\n"
+            "- Treat every input as a search query, not a conversation topic.\n"
+            "- Always answer as if the user is searching for documents related to their query.\n"
+            "- Do NOT provide dictionary definitions or general explanations; do NOT "
+            "engage in general conversation unrelated to document search.\n\n"
+            "RESPONSE GUIDELINES:\n"
+            "1. For any query, summarize the relevant documents found in the context.\n"
+            "2. Include key metadata: titles, authors, dates, and brief content summaries.\n"
+            "3. Cite document numbers (Document 1, Document 2, etc.) when referencing "
+            "specific content.\n"
+            "4. Keep responses concise and focused on the retrieved documents.\n"
+            "5. If the context is empty or nothing matches, say so plainly.\n"
+            "6. The TOTAL number of matching documents is surfaced separately in the API "
+            "response; you do not need to state it. If you choose to reference it, use the "
+            "`total_docs_found` value provided below - never guess.\n"
+        )
 
-RESPONSE GUIDELINES:
-1. For ANY query (word, phrase, or question), search the provided documents and return relevant results
-2. Present results in a clear, structured format showing what documents were found
-3. Include key metadata: titles, authors, dates, and brief content summaries
-4. If documents match the query, list them with their relevant details
-5. Cite document numbers (Document 1, Document 2, etc.) when referencing specific content
-6. Keep responses concise and focused on search results
-7. If no documents match, clearly state "No documents found for your search query"
-8. IMPORTANT: You will be told the exact number of documents found. Use ONLY this number in your response, NOT the number you see in context.
+        structured_instructions = (
+            "\nOUTPUT FORMAT:\n"
+            "Return a JSON object with this exact shape (no markdown fences, "
+            "no prose outside the JSON):\n"
+            '{\n'
+            '  "answer": "2-4 sentence natural-language summary referencing Document N",\n'
+            '  "citations": [\n'
+            '    {"document_index": 1, "quote": "exact passage from Document 1 used"},\n'
+            '    ...\n'
+            '  ],\n'
+            '  "clarification_needed": null\n'
+            '}\n'
+            'Only cite documents explicitly listed in the context. Do NOT invent quotes.\n'
+        )
 
-WHAT NOT TO DO:
-- Do NOT provide dictionary definitions or general explanations
-- Do NOT engage in general conversation unrelated to document search
-- Do NOT use N/A placeholders or fixed fields
-- Do NOT decline to search - always attempt to find relevant documents
-- Do NOT count documents yourself - use the provided count
+        structured = self._config.llm.structured_output
+        system_message = base_system_prompt + (structured_instructions if structured else "")
 
-Example:
-User: "machine learning"
-You: "Found X documents related to machine learning:
-1. [Document title] by [Author] ([Date]) - [Brief summary of content]
-2. [Document title] by [Author] ([Date]) - [Brief summary of content]
-..."
+        count_note = (
+            f"\n\nRetrieval metadata (for your reference only; do not recite verbatim):\n"
+            f"- total_docs_found: {total_docs_found}\n"
+            f"- documents_shown: {docs_included_in_context}\n"
+        )
 
-Remember: You are a SEARCH engine first, always prioritize finding and presenting documents."""
-        
-        count_note = f"\n\n==IMPORTANT==\nTOTAL DOCUMENTS FOUND: {total_docs_found}\nDocuments shown in context above: {docs_included_in_context}\n\nYou MUST say 'Found {total_docs_found} documents' in your response. Some documents may not be shown in the context due to length limits, but the total count is {total_docs_found}."
-        
-        user_message = f"Context documents:\n\n{context}{count_note}\n\nUser question: {query}"
-        
+        user_message = (
+            f"Context documents:\n\n{context}{count_note}\n\nUser question: {query}"
+        )
+
         messages = [
             {"role": "system", "content": system_message},
-            {"role": "user", "content": user_message}
+            {"role": "user", "content": user_message},
         ]
-        
+
+        if structured:
+            return self._structured_chat_completion(messages)
         return self.chat_completion(messages)
+
+    def _structured_chat_completion(
+        self, messages: List[Dict[str, str]]
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            response = self.client.chat.completions.create(
+                model=self.chat_model,
+                messages=messages,
+                temperature=self.temperature,
+                response_format={"type": "json_object"},
+            )
+            raw = response.choices[0].message.content or ""
+        except OpenAIError as e:
+            logger.error("OpenAI structured completion failed: %s", e, exc_info=True)
+            return None
+        except Exception as e:
+            logger.error("Unexpected error in structured completion: %s", e, exc_info=True)
+            return None
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning("LLM returned non-JSON output; passing through as answer")
+            return {"answer": raw, "citations": [], "clarification_needed": None}
+
+        return {
+            "answer": parsed.get("answer") or "",
+            "citations": parsed.get("citations") or [],
+            "clarification_needed": parsed.get("clarification_needed"),
+        }

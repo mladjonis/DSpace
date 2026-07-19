@@ -30,6 +30,8 @@ wheels/
 
 # Vector Database
 chroma_db/
+qdrant_data/
+qdrant_storage/
 *.db
 *.sqlite
 

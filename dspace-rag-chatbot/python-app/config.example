@@ -6,8 +6,14 @@ OPENAI_EMBEDDING_MODEL=your_openai_model_for_embedding
 OPENAI_QUERY_ANALYSIS_MODEL=your_openai_model_for_query_analysis
 
 # set to 'true' to use Sentence Transformers, 'false' to use OpenAI
-USE_SENTENCE_TRANSFORMERS=true
+USE_SENTENCE_TRANSFORMERS=false
 SENTENCE_TRANSFORMER_MODEL=your_sentence_transformers_model_for_generating_response
+
+TEMPERATURE=0.3
+MAX_CONTEXT_TOKENS=6000
+
+LLM_STRUCTURED_OUTPUT=true
+
 
 SOLR_URL=http://localhost:8983/solr
 SOLR_COLLECTION=search
@@ -17,71 +23,84 @@ SOLR_GET_ALL_FIELDS=admin/luke
 # use QDRANT_PATH and QDRANT_IN_MEMORY only if running for some separate tests, otherwise use docker to spin up instance
 QDRANT_PATH=./qdrant_storage
 QDRANT_IN_MEMORY=false
-
 QDRANT_HOST=localhost
 QDRANT_PORT=6333
-
 QDRANT_COLLECTION=dspace_documents
 
 FLASK_PORT=5001
 FLASK_HOST=0.0.0.0
 FLASK_DEBUG=True
+LOG_LEVEL=INFO
+LOG_FILE=./logs/rag-chatbot.log
+LOG_MAX_BYTES=10485760
+LOG_BACKUP_COUNT=7
 
-MAX_RETRIEVED_DOCS=5
-TEMPERATURE=0.7
 
 # additional feature to use also metadata filtering not only semantic search, requires OpenAI for query analysis
 ENABLE_METADATA_FILTERING=true
 
-ENABLE_CHUNKING=true
-
-CHUNK_SIZE_OPENAI=6000
-
-CHUNK_SIZE_SENTENCE_TRANSFORMERS=1500
-
-CHUNK_OVERLAP_PERCENTAGE=0.1
-
-MIN_CHUNK_SIZE=50
-
-# if document is chunked and matched in search retrieve full document for better response generation
-RETRIEVE_FULL_DOCUMENT=true
-
-# options: 'combined' or 'field_list'
-# 'combined': extract all text fields and combine them
-# 'field_list': extract only specific fields defined in EXTRACTION_FIELD_LIST
-CONTENT_EXTRACTION_STRATEGY=field_list
-
-EXTRACTION_FIELD_LIST=dc.title,dc.description.abstract,fulltext,dc.subject
-
-META_DATA_FIELD_LIST=dc.title,dc.description.abstract,dc.subject
-
-FIELD_SEMANTIC_MAPPING=dc.title:Title,dc.description.abstract:Abstract,fulltext:Full Text,dc.subject:Subjects,author:Authors,dc.contributor:Contributors,dc.date.issued_dt:Publication Date,dc.description:Description,dc.publisher:Publisher
-
-DEFAULT_PAGE_SIZE=10
-MAX_PAGE_SIZE=50
-
-MAX_CONTEXT_TOKENS=6000
-
-# adjust per model and per needs
-MIN_SIMILARITY_SCORE_OPENAI=0.35
-
-# adjust per model and per needs
-MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS=0.25
-
-# Hybrid search (BM25 + Vector with Reciprocal Rank Fusion)
 ENABLE_HYBRID_SEARCH=true
 HYBRID_VECTOR_RESULTS=30
 HYBRID_BM25_RESULTS=30
 RRF_K=20
 SOLR_BM25_QUERY_FIELDS=dc.title^3 dc.description.abstract^2 fulltext dc.subject^2 author^2
 
-# Redis caching for query analysis and embeddings
+
+PARENT_AGGREGATION_STRATEGY=mean_top_k
+PARENT_AGGREGATION_TOP_K=3
+
+
+BM25_ONLY_PARENT_CAP=5
+BM25_CHUNKS_PER_PARENT=2
+
+
+MIN_SIMILARITY_SCORE_OPENAI=0.35
+MIN_SIMILARITY_SCORE_SENTENCE_TRANSFORMERS=0.25
+
+
+FILTER_THRESHOLD_FACTOR=0.5
+
+USE_GAP_BASED_CUTOFF=false
+GAP_BASED_CUTOFF_RATIO=0.75
+
+
+#these two configs are used together with `RETRIEVE_FULL_DOCUMENT_WINDOW`, 
+#if set to true, they are ignored
+NEIGHBOR_CHUNKS_BEFORE=1
+NEIGHBOR_CHUNKS_AFTER=1
+
+RETRIEVE_FULL_DOCUMENT_WINDOW=false
+
+NO_ANSWER_THRESHOLD=0.25
+# NO_ANSWER_RRF_THRESHOLD=0.02
+
+DEFAULT_PAGE_SIZE=10
+MAX_PAGE_SIZE=50
+
+CHUNKS_SCROLL_PAGE_SIZE=256
+
+ENABLE_CHUNKING=true
+CHUNK_SIZE_OPENAI=6000
+CHUNK_SIZE_SENTENCE_TRANSFORMERS=1500
+CHUNK_OVERLAP_PERCENTAGE=0.1
+MIN_CHUNK_SIZE=50
+
+
+# options: 'combined' or 'field_list'
+# 'combined': extract all text fields and combine them
+# 'field_list': extract only fields listed in config/fields.yaml
+CONTENT_EXTRACTION_STRATEGY=field_list
+
+MIN_REMAINING_CONTEXT_TOKENS=100
+IMPORTANT_TEXT_MAX_RATIO=0.3
+
 ENABLE_CACHE=true
 REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_DB=0
-REDIS_PASSWORD=None
-# TTL in seconds: 3600 = 1 hour
+REDIS_PASSWORD=
 CACHE_TTL_QUERY_ANALYSIS=3600
 CACHE_TTL_EMBEDDING=3600
+CACHE_TTL_CHAT_REWRITE=3600
 
+LAST_INDEXED_KEY=rag:last_indexed_at

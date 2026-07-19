@@ -1,0 +1,49 @@
+extraction_fields:
+  - dc.title
+  - dc.description.abstract
+  - fulltext
+  - dc.subject
+
+metadata_fields:
+  - author
+  - dc.title
+  - dc.description.abstract
+  - dc.subject
+  - dc.date.issued_dt
+  - dc.publisher
+  - dc.language
+
+semantic_mapping:
+  dc.title: Title
+  dc.description.abstract: Abstract
+  fulltext: Full Text
+  dc.subject: Subjects
+  author: Authors
+  dc.contributor: Contributors
+  dc.date.issued_dt: Publication Date
+  dc.description: Description
+  dc.publisher: Publisher
+
+field_descriptions:
+  dc.title: Document title
+  dc.description.abstract: Abstract or description
+  dc.description: Description text
+  dc.subject: Keywords or subject terms
+  author: Authors or creators
+  dc.contributor: Contributors
+  dc.date.issued_dt: Publication date (RFC3339 / ISO 8601)
+  dc.type: Document type (e.g. article, thesis)
+  dc.publisher: Publisher
+  dc.language: Language
+
+filterable_list_fields:
+  - author
+  - dc.subject
+
+case_insensitive_text_fields:
+  - dc.publisher
+  - dc.type
+  - dc.language
+
+text_index_fields:
+  - dc.date.issued_dt
