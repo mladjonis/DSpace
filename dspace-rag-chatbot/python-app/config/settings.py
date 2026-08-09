@@ -32,7 +32,7 @@ class LLMConfig(BaseSettings):
     openai_query_analysis_model: str = Field(
         default="gpt-4o-mini", alias="OPENAI_QUERY_ANALYSIS_MODEL"
     )
-
+    
     use_sentence_transformers: bool = Field(
         default=False, alias="USE_SENTENCE_TRANSFORMERS"
     )
@@ -88,8 +88,7 @@ class RetrievalConfig(BaseSettings):
     hybrid_bm25_results: int = Field(default=30, alias="HYBRID_BM25_RESULTS")
     rrf_k: int = Field(default=20, alias="RRF_K")
 
-    #TODO: check values and following settings (no_answer_threshold, no_answer_rrf_threshold,
-    # hybrid_bm25_min_score_ratio, hybrid_parent_gap_cutoff_ratio), there are still some cases that are not quite correct.
+    #TODO: check values and following settings (no_answer_threshold, hybrid_bm25_min_score_ratio, hybrid_parent_gap_cutoff_ratio), there are still some cases that are not quite correct.
     # possible refactor of hybrid search and use ranking by each path (arm) of the pipeline and then group
     hybrid_bm25_min_score_ratio: float = Field(
         default=0.25, alias="HYBRID_BM25_MIN_SCORE_RATIO"
@@ -139,8 +138,57 @@ class RetrievalConfig(BaseSettings):
     )
 
     no_answer_threshold: float = Field(default=0.25, alias="NO_ANSWER_THRESHOLD")
-    no_answer_rrf_threshold: Optional[float] = Field(
-        default=0.02, alias="NO_ANSWER_RRF_THRESHOLD"
+
+    no_answer_dense_min_score: Optional[float] = Field(
+        default=None, alias="NO_ANSWER_DENSE_MIN_SCORE", ge=-1.0, le=1.0
+    )
+    no_answer_dense_min_margin: float = Field(
+        default=0.0, alias="NO_ANSWER_DENSE_MIN_MARGIN", ge=0.0
+    )
+    no_answer_lexical_min_score: float = Field(
+        default=7.5, alias="NO_ANSWER_LEXICAL_MIN_SCORE", ge=0.0
+    )
+    no_answer_lexical_min_query_coverage: float = Field(
+        default=0.50,
+        alias="NO_ANSWER_LEXICAL_MIN_QUERY_COVERAGE",
+        ge=0.0,
+        le=1.0,
+    )
+    no_answer_lexical_min_margin_ratio: float = Field(
+        default=0.0,
+        alias="NO_ANSWER_LEXICAL_MIN_MARGIN_RATIO",
+        ge=0.0,
+        le=1.0,
+    )
+    no_answer_dual_arm_dense_floor: float = Field(
+        default=0.40,
+        alias="NO_ANSWER_DUAL_ARM_DENSE_FLOOR",
+        ge=-1.0,
+        le=1.0,
+    )
+    no_answer_dual_arm_lexical_floor: float = Field(
+        default=2.0, alias="NO_ANSWER_DUAL_ARM_LEXICAL_FLOOR", ge=0.0
+    )
+    no_answer_dual_arm_min_query_coverage: float = Field(
+        default=0.40,
+        alias="NO_ANSWER_DUAL_ARM_MIN_QUERY_COVERAGE",
+        ge=0.0,
+        le=1.0,
+    )
+    no_answer_filtered_dense_min_score: float = Field(
+        default=0.30,
+        alias="NO_ANSWER_FILTERED_DENSE_MIN_SCORE",
+        ge=-1.0,
+        le=1.0,
+    )
+    no_answer_filtered_dense_min_query_coverage: float = Field(
+        default=0.25,
+        alias="NO_ANSWER_FILTERED_DENSE_MIN_QUERY_COVERAGE",
+        ge=0.0,
+        le=1.0,
+    )
+    no_answer_min_credible_hits: int = Field(
+        default=1, alias="NO_ANSWER_MIN_CREDIBLE_HITS", ge=1
     )
 
     chunks_scroll_page_size: int = Field(
@@ -163,7 +211,7 @@ class StorageConfig(BaseSettings):
     )
     qdrant_path: str = Field(default="./qdrant_storage", alias="QDRANT_PATH")
     qdrant_in_memory: bool = Field(default=False, alias="QDRANT_IN_MEMORY")
-
+    
     solr_url: str = Field(default="http://localhost:8983/solr", alias="SOLR_URL")
     solr_collection: str = Field(default="search", alias="SOLR_COLLECTION")
     solr_get_all_fields_path: str = Field(

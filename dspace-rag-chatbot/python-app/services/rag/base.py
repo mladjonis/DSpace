@@ -1,5 +1,5 @@
-import logging
 from __future__ import annotations
+import logging
 from typing import Optional
 from services.cache_service import CacheService
 from services.chunking_service import ChunkingService

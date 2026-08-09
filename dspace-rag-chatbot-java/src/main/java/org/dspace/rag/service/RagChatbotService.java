@@ -24,7 +24,7 @@ public class RagChatbotService {
     @Value("${rag.chatbot.url:http://localhost:5001}")
     private String ragChatbotUrl;
 
-    @Value("${rag.chatbot.timeout:30}")
+    @Value("${rag.chatbot.timeout:90}")
     private int timeoutSeconds;
 
     private final HttpClient httpClient;

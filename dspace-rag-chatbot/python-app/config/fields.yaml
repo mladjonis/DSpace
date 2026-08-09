@@ -13,6 +13,24 @@ metadata_fields:
   - dc.publisher
   - dc.language
 
+#keep in sync with metadata_fields, for now its okay that they are different
+#also . and _ because of different parsing so its covering all
+exact_metadata_match_fields:
+  - dc.title
+  - dc_title
+  - title
+  - author
+  - authors
+  - dc.contributor.author
+  - dc_contributor_author
+  - dc.subject
+  - dc_subject
+  - subject
+  - subjects
+  - search.uniqueid
+  - search_uniqueid
+  - solr_id
+
 semantic_mapping:
   dc.title: Title
   dc.description.abstract: Abstract

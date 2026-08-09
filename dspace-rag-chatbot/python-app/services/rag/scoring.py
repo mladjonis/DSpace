@@ -15,6 +15,7 @@ def hybrid_search_results(
     similarity_scores: Optional[List[float]] = None,
     metadatas: Optional[List[Dict[str, Any]]] = None,
     ids: Optional[List[str]] = None,
+    retrieval_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     docs = documents or []
     return {
@@ -27,6 +28,7 @@ def hybrid_search_results(
         "total_fetched": len(docs),
         "total_parents": total_parents,
         "bm25_num_found": bm25_num_found,
+        "retrieval_evidence": retrieval_evidence or {},
     }
 
 

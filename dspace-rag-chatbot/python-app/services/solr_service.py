@@ -4,8 +4,14 @@ from typing import Any, Dict, List, Optional
 import pysolr
 import requests
 from config import AppConfig, FieldsConfig
+from services.filter_normalization import (
+    DATE_FILTER_FIELDS,
+    normalize_metadata_filters,
+)
+from services.search_contract import serialize_search_error, status_for_hits
 
 logger = logging.getLogger(__name__)
+ITEM_QUERY = "search.resourcetype:Item"
 
 
 class SolrService:
@@ -24,7 +30,7 @@ class SolrService:
         solr_collection_url = f"{self.solr_url.rstrip('/')}/{self.search_collection}"
         self.solr = pysolr.Solr(solr_collection_url, always_commit=True, timeout=10)
         self._field_list_cache: Optional[List[str]] = None
-    
+
     def get_all_field_names(self) -> List[str]:
         if self._field_list_cache is not None:
             return self._field_list_cache
@@ -153,7 +159,10 @@ class SolrService:
         query_fields: Optional[str] = None,
         metadata_filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        normalized_filters: Dict[str, Any] = {}
+        fq_clauses: List[str] = [ITEM_QUERY]
         try:
+            normalized_filters = normalize_metadata_filters(metadata_filters)
             search_params: Dict[str, Any] = {
                 'rows': num_results,
                 'fl': 'search.uniqueid,search.resourceid,score',
@@ -165,10 +174,9 @@ class SolrService:
                 search_params['q.op'] = 'OR'
                 search_params['mm'] = self._compute_edismax_mm(query)
 
-            fq_clauses = self._build_solr_fq(metadata_filters or {})
-            if fq_clauses:
-                search_params['fq'] = fq_clauses
-                logger.debug("Solr fq clauses: %s", fq_clauses)
+            fq_clauses.extend(self._build_solr_fq(normalized_filters))
+            search_params['fq'] = fq_clauses
+            logger.debug("Solr fq clauses: %s", fq_clauses)
 
             results = self.solr.search(query, **search_params)
 
@@ -193,10 +201,22 @@ class SolrService:
                 'results': bm25_results,
                 'num_found': int(num_found) if num_found is not None else len(bm25_results),
                 'fq': fq_clauses,
+                'normalized_filters': normalized_filters,
+                'status': status_for_hits(
+                    int(num_found) if num_found is not None else len(bm25_results)
+                ),
+                'error': None,
             }
         except Exception as e:
             logger.error("Error performing BM25 keyword search: %s", e, exc_info=True)
-            return {'results': [], 'num_found': 0, 'fq': []}
+            return {
+                'results': [],
+                'num_found': 0,
+                'fq': fq_clauses,
+                'normalized_filters': normalized_filters,
+                'status': 'error',
+                'error': serialize_search_error(e),
+            }
 
     _UNSAFE_CHARS = re.compile(r'(["\\])')
 
@@ -221,7 +241,11 @@ class SolrService:
     def _format_date_bound(cls, value: str, *, upper: bool) -> str:
         value = str(value).strip()
         if re.match(r'^\d{4}$', value):
-            return f"{value}-12-31T23:59:59Z" if upper else f"{value}-01-01T00:00:00Z"
+            return (
+                f"{value}-12-31T23:59:59.999999Z"
+                if upper
+                else f"{value}-01-01T00:00:00Z"
+            )
         return value
 
     _PERSON_NAME_FIELDS = frozenset({"author", "dc.contributor"})
@@ -268,8 +292,24 @@ class SolrService:
         if not metadata_filters:
             return fq
 
-        for field, value in metadata_filters.items():
+        normalized_filters = normalize_metadata_filters(metadata_filters)
+        for field, value in normalized_filters.items():
             if value is None or value == "":
+                continue
+
+            if field in DATE_FILTER_FIELDS and isinstance(value, list):
+                alternatives: List[str] = []
+                for item in value:
+                    if isinstance(item, dict) and ("from" in item or "to" in item):
+                        from_val = str(item.get("from") or "*")
+                        to_val = str(item.get("to") or "*")
+                        alternatives.append(f"{field}:[{from_val} TO {to_val}]")
+                    elif item not in (None, ""):
+                        safe_val = cls._escape_solr_value(str(item).strip())
+                        if safe_val:
+                            alternatives.append(f'{field}:"{safe_val}"')
+                if alternatives:
+                    fq.append(f"({' OR '.join(alternatives)})")
                 continue
 
             if isinstance(value, dict) and ("from" in value or "to" in value):

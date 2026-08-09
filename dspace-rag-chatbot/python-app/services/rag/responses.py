@@ -12,6 +12,7 @@ from api.schemas import (
     StatsResponse,
     VectorDBStats,
 )
+from services.rag.citations import filter_verified_citations
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ def query_success_response(
         response=response,
         documents=context_docs,
         num_docs_found=total_matching_docs,
-        citations=citations,
+        citations=filter_verified_citations(citations, context_docs),
         total_results=total_matching_docs,
         has_more=has_more_chunks,
         total_results_is_approximate=total_is_approximate,

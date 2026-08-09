@@ -1,10 +1,15 @@
+from __future__ import annotations
+
+from copy import deepcopy
 import logging
 from typing import Any, Dict, List, Optional, Tuple
-from __future__ import annotations
+
 from api.schemas import ChatResponse
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
+from services.rag.gating import GateThresholds, evaluate_search_gate
 from services.rag.responses import (
+    build_chat_response,
     query_embedding_error_response,
     query_generation_error_response,
     query_low_confidence_response,
@@ -16,13 +21,18 @@ from services.rag.scoring import apply_gap_based_cutoff
 
 logger = logging.getLogger(__name__)
 
+_DETERMINISTIC_INPUT_MEMO_LIMIT = 512
+
 
 class QueryPipeline(RagComponent):
-    _REWRITE_WINDOW = 6  # TODO: extract to config: last N turns kept as context for the rewrite
+    _REWRITE_WINDOW = 6
 
     def __init__(self, container: ServiceContainer) -> None:
         super().__init__(container)
         self._retriever = Retriever(container)
+        # TODO: temp fix for pagination issue, because model and qdrant returns sometimes different results
+        self._analysis_memo: Dict[str, Dict[str, Any]] = {}
+        self._embedding_memo: Dict[Tuple[str, str], Tuple[float, ...]] = {}
 
     def _resolve_page_params(
         self, page: int, page_size: Optional[int]
@@ -34,15 +44,31 @@ class QueryPipeline(RagComponent):
         offset = (page - 1) * page_size
         return page_size, offset
 
-    def _analyze_query(
-        self, user_query: str
-    ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    def _analyze_query(self, user_query: str) -> Dict[str, Any]:
+        analysis_memo = getattr(self, "_analysis_memo", None)
+        if analysis_memo is None:
+            analysis_memo = {}
+            self._analysis_memo = analysis_memo
+
+        cached = analysis_memo.get(user_query)
+        if cached is not None:
+            return deepcopy(cached)
+
         metadata_filters = None
         semantic_query = user_query
         use_semantic_ranking = True
+        raw_analysis: Dict[str, Any] = {
+            "has_filters": False,
+            "filters": {},
+            "semantic_query": user_query,
+            "use_semantic_ranking": True,
+            "confidence": None,
+            "source": "metadata_filtering_disabled",
+        }
 
         if self.enable_metadata_filtering and self.query_analysis_service:
             query_analysis = self.query_analysis_service.analyze_query(user_query)
+            raw_analysis = dict(query_analysis)
 
             if query_analysis.get("has_filters", False):
                 metadata_filters = query_analysis.get("filters", {})
@@ -61,7 +87,16 @@ class QueryPipeline(RagComponent):
 
             logger.info("Semantic query: %s", semantic_query)
 
-        return metadata_filters, semantic_query, use_semantic_ranking
+        result = {
+            "raw": raw_analysis,
+            "metadata_filters": metadata_filters,
+            "semantic_query": semantic_query,
+            "use_semantic_ranking": use_semantic_ranking,
+        }
+        if len(analysis_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
+            analysis_memo.pop(next(iter(analysis_memo)))
+        analysis_memo[user_query] = deepcopy(result)
+        return result
 
     def _resolve_query_embedding(
         self, semantic_query: str
@@ -71,15 +106,31 @@ class QueryPipeline(RagComponent):
             if hasattr(self.embedding_service, "cache_tag")
             else None
         )
+        memo_key = (str(embedding_tag or ""), semantic_query)
+        embedding_memo = getattr(self, "_embedding_memo", None)
+        if embedding_memo is None:
+            embedding_memo = {}
+            self._embedding_memo = embedding_memo
+
+        memoized = embedding_memo.get(memo_key)
+        if memoized is not None:
+            return list(memoized)
+
         query_embedding = self.cache_service.get_embedding(
             semantic_query, model_tag=embedding_tag
         )
         if query_embedding:
             logger.debug("Embedding cache hit for: %s.", semantic_query[:50])
+            if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
+                embedding_memo.pop(next(iter(embedding_memo)))
+            embedding_memo[memo_key] = tuple(query_embedding)
             return query_embedding
 
         query_embedding = self.embedding_service.create_embedding(semantic_query)
         if query_embedding:
+            if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
+                embedding_memo.pop(next(iter(embedding_memo)))
+            embedding_memo[memo_key] = tuple(query_embedding)
             self.cache_service.set_embedding(
                 semantic_query, query_embedding, model_tag=embedding_tag
             )
@@ -121,8 +172,6 @@ class QueryPipeline(RagComponent):
         metadata_filters: Optional[Dict[str, Any]],
         use_semantic_ranking: bool,
     ) -> Tuple[Dict[str, Any], bool]:
-        retrieval = self._config.retrieval
-
         if metadata_filters and not use_semantic_ranking:
             logger.info("Using filter-only search (no semantic ranking)")
             search_results = self.vector_db_service.query_by_filter(
@@ -150,18 +199,22 @@ class QueryPipeline(RagComponent):
                 metadata_filters=metadata_filters,
             )
 
+        return self._apply_gap_cutoff(search_results), False
+
+    def _apply_gap_cutoff(self, search_results: Dict[str, Any]) -> Dict[str, Any]:
+        retrieval = self._config.retrieval
         if retrieval.use_gap_based_cutoff and search_results.get("documents"):
-            search_results = apply_gap_based_cutoff(
+            return apply_gap_based_cutoff(
                 search_results, ratio=retrieval.gap_based_cutoff_ratio
             )
-
-        return search_results, False
+        return search_results
 
     def _context_from_filter_only(
         self,
         search_results: Dict[str, Any],
         metadata_filters: Optional[Dict[str, Any]],
         offset: int,
+        page_size: int,
     ) -> Tuple[List[Dict[str, Any]], int, bool, bool]:
         context_docs = self._retriever.aggregate_chunks_by_parent(search_results)
 
@@ -173,7 +226,7 @@ class QueryPipeline(RagComponent):
         else:
             total_matching_docs = len(context_docs)
 
-        has_more_chunks = (offset + len(context_docs)) < total_matching_docs
+        has_more_chunks = (offset + page_size) < total_matching_docs
         logger.info(
             "Filter-only: %d chunks -> %d parent docs, total_matching=%s, has_more=%s",
             len(search_results.get("documents") or []),
@@ -188,6 +241,7 @@ class QueryPipeline(RagComponent):
         search_results: Dict[str, Any],
         metadata_filters: Optional[Dict[str, Any]],
         offset: int,
+        page_size: int,
     ) -> Tuple[List[Dict[str, Any]], int, bool, bool]:
         context_docs = []
         for i in range(len(search_results["documents"])):
@@ -206,7 +260,7 @@ class QueryPipeline(RagComponent):
             self.vector_db_service.count_with_filter(metadata_filters)
             or len(context_docs)
         )
-        has_more_chunks = (offset + len(context_docs)) < total_matching_docs
+        has_more_chunks = (offset + page_size) < total_matching_docs
         return context_docs, total_matching_docs, has_more_chunks, False
 
     def _assemble_context(
@@ -221,7 +275,7 @@ class QueryPipeline(RagComponent):
 
         if filter_only_search:
             return self._context_from_filter_only(
-                search_results, metadata_filters, offset
+                search_results, metadata_filters, offset, page_size
             )
 
         if (
@@ -246,7 +300,7 @@ class QueryPipeline(RagComponent):
                 )
                 total_is_approximate = False
 
-            has_more_chunks = (offset + len(context_docs)) < total_matching_docs
+            has_more_chunks = (offset + page_size) < total_matching_docs
             logger.info(
                 "Aggregation: %d chunks -> %d docs (total=%d%s, has_more=%s)",
                 chunks_returned,
@@ -263,7 +317,7 @@ class QueryPipeline(RagComponent):
             )
 
         return self._context_from_raw_chunks(
-            search_results, metadata_filters, offset
+            search_results, metadata_filters, offset, page_size
         )
 
     def _generate_answer(
@@ -293,46 +347,143 @@ class QueryPipeline(RagComponent):
 
         return response, citations
 
-    def _is_low_confidence(
+    def _evaluate_gate(
         self,
         context_docs: List[Dict[str, Any]],
         search_results: Dict[str, Any],
-    ) -> bool:
-        if not context_docs:
-            return True
-        retrieval = self._config.retrieval
+        query_text: str,
+        metadata_filters: Optional[Dict[str, Any]],
+        filter_only_search: bool,
+        *,
+        hybrid_enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        result = evaluate_search_gate(
+            search_results=search_results,
+            context_docs=context_docs,
+            query_text=query_text,
+            thresholds=GateThresholds.from_config(self._config.retrieval),
+            metadata_filters=metadata_filters,
+            exact_metadata_fields=self._fields.exact_metadata_match_fields,
+            filter_only=filter_only_search,
+            hybrid_enabled=(
+                self.enable_hybrid_search
+                if hybrid_enabled is None
+                else hybrid_enabled
+            ),
+            require_materialized_context=True,
+        )
+        logger.info(
+            "No-answer evidence gate: decision=%s reason=%s degraded=%s",
+            result["decision"],
+            result["reason"],
+            result["degraded"],
+        )
+        return result
 
-        #TODO: this will probably be changed or even deleted since it's not gettign the wanted results always.
-        #needs more testing!
-        if self.enable_hybrid_search:
-            rrf_threshold = retrieval.no_answer_rrf_threshold
-            if rrf_threshold is not None and rrf_threshold > 0:
-                scores = search_results.get("similarity_scores") or []
-                if scores:
-                    top_rrf = max(float(s) for s in scores)
-                    if top_rrf < rrf_threshold:
-                        logger.debug(
-                            "no-answer gate: top RRF %.4f < threshold %.4f",
-                            top_rrf,
-                            rrf_threshold,
-                        )
-                        return True
-            return False
+    @staticmethod
+    def _retrieval_error_response(
+        user_query: str,
+        page: int,
+        page_size: int,
+        gate_result: Dict[str, Any],
+    ) -> ChatResponse:
+        error_arms = ", ".join(gate_result.get("error_arms") or []) or "retrieval"
+        return build_chat_response(
+            user_query=user_query,
+            page=page,
+            page_size=page_size,
+            success=False,
+            response=(
+                "The repository search could not be completed. Please try "
+                "again later."
+            ),
+            no_answer=False,
+            error=f"Retrieval service error ({error_arms})",
+        )
 
-        threshold = retrieval.no_answer_threshold
-        if threshold and threshold > 0:
-            top = max(
-                (float(d.get("similarity_score") or 0.0) for d in context_docs),
-                default=0.0,
+    def _retrieve_and_evaluate_gate(
+        self,
+        user_query: str,
+        *,
+        page: int,
+        page_size: Optional[int],
+    ) -> Dict[str, Any]:
+        resolved_page_size, offset = self._resolve_page_params(page, page_size)
+        analysis = self._analyze_query(user_query)
+        metadata_filters = analysis["metadata_filters"]
+        semantic_query = str(analysis["semantic_query"] or "")
+        use_semantic_ranking = bool(analysis["use_semantic_ranking"])
+        search_query = semantic_query.strip() or user_query
+        filter_only_search = bool(metadata_filters and not use_semantic_ranking)
+        requires_embedding = not filter_only_search
+        query_embedding = None
+        if requires_embedding:
+            query_embedding = self._resolve_query_embedding(search_query)
+            if not query_embedding:
+                return {
+                    "user_query": user_query,
+                    "page": page,
+                    "page_size": resolved_page_size,
+                    "execution_error": "embedding_error",
+                    "search_results": {},
+                    "context_docs": [],
+                    "gate_result": None,
+                    "total_matching_docs": 0,
+                    "has_more_chunks": False,
+                    "total_is_approximate": False,
+                }
+
+        min_similarity = self._config.get_min_similarity_score()
+        effective_score_threshold = self._effective_threshold(
+            metadata_filters, min_similarity
+        )
+        search_results, filter_only_search = self._run_search(
+            query_embedding=query_embedding or [],
+            semantic_query=search_query,
+            page_size=resolved_page_size,
+            offset=offset,
+            effective_score_threshold=effective_score_threshold,
+            metadata_filters=metadata_filters,
+            use_semantic_ranking=use_semantic_ranking,
+        )
+
+        context_docs: List[Dict[str, Any]] = []
+        total_matching_docs = 0
+        has_more_chunks = False
+        total_is_approximate = False
+        if search_results.get("documents"):
+            (
+                context_docs,
+                total_matching_docs,
+                has_more_chunks,
+                total_is_approximate,
+            ) = self._assemble_context(
+                search_results=search_results,
+                filter_only_search=filter_only_search,
+                metadata_filters=metadata_filters,
+                offset=offset,
+                page_size=resolved_page_size,
             )
-            if top < threshold:
-                logger.debug(
-                    "no-answer gate: top similarity %.4f < threshold %.4f",
-                    top,
-                    threshold,
-                )
-                return True
-        return False
+
+        gate_result = self._evaluate_gate(
+            context_docs=context_docs,
+            search_results=search_results,
+            query_text=search_query or user_query,
+            metadata_filters=metadata_filters,
+            filter_only_search=filter_only_search,
+        )
+        return {
+            "user_query": user_query,
+            "page": page,
+            "page_size": resolved_page_size,
+            "execution_error": None,
+            "search_results": search_results,
+            "context_docs": context_docs,
+            "gate_result": gate_result,
+            "total_matching_docs": total_matching_docs,
+            "has_more_chunks": has_more_chunks,
+            "total_is_approximate": total_is_approximate,
+        }
 
     def _rewrite_standalone_query(
         self,
@@ -418,49 +569,35 @@ class QueryPipeline(RagComponent):
         if messages:
             user_query = self._rewrite_standalone_query(messages, user_query)
 
-        page_size, offset = self._resolve_page_params(page, page_size)
-
-        metadata_filters, semantic_query, use_semantic_ranking = self._analyze_query(
-            user_query
+        prepared = self._retrieve_and_evaluate_gate(
+            user_query,
+            page=page,
+            page_size=page_size,
         )
-
-        filter_only = bool(metadata_filters and not use_semantic_ranking)
-        embed_text = semantic_query.strip() or (user_query if not filter_only else "")
-        query_embedding = (
-            self._resolve_query_embedding(embed_text) if embed_text else None
-        )
-        if not query_embedding and not filter_only:
+        page_size = prepared["page_size"]
+        if prepared["execution_error"] == "embedding_error":
             return query_embedding_error_response(user_query, page, page_size)
 
-        min_similarity = self._config.get_min_similarity_score()
-        effective_score_threshold = self._effective_threshold(
-            metadata_filters, min_similarity
-        )
+        search_results = prepared["search_results"]
+        context_docs = prepared["context_docs"]
+        gate_result = prepared["gate_result"]
 
-        search_results, filter_only_search = self._run_search(
-            query_embedding=query_embedding,
-            semantic_query=semantic_query,
-            page_size=page_size,
-            offset=offset,
-            effective_score_threshold=effective_score_threshold,
-            metadata_filters=metadata_filters,
-            use_semantic_ranking=use_semantic_ranking,
-        )
-
-        if not search_results["documents"]:
+        if not search_results.get("documents"):
+            if gate_result["decision"] == "retrieval_error":
+                return self._retrieval_error_response(
+                    user_query, page, page_size, gate_result
+                )
             return query_no_results_response(user_query, page, page_size)
 
-        context_docs, total_matching_docs, has_more_chunks, total_is_approximate = (
-            self._assemble_context(
-                search_results=search_results,
-                filter_only_search=filter_only_search,
-                metadata_filters=metadata_filters,
-                offset=offset,
-                page_size=page_size,
+        if gate_result["decision"] == "retrieval_error":
+            return self._retrieval_error_response(
+                user_query, page, page_size, gate_result
             )
-        )
 
-        if self._is_low_confidence(context_docs, search_results):
+        total_matching_docs = prepared["total_matching_docs"]
+        has_more_chunks = prepared["has_more_chunks"]
+        total_is_approximate = prepared["total_is_approximate"]
+        if gate_result["decision"] == "refuse":
             return query_low_confidence_response(
                 user_query=user_query,
                 page=page,

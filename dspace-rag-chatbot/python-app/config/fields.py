@@ -9,6 +9,7 @@ import yaml
 _REQUIRED_KEYS = (
     "extraction_fields",
     "metadata_fields",
+    "exact_metadata_match_fields",
     "semantic_mapping",
     "field_descriptions",
     "filterable_list_fields",
@@ -25,6 +26,7 @@ class FieldsConfigError(Exception):
 class FieldsConfig:
     extraction_fields: List[str] = field(default_factory=list)
     metadata_fields: List[str] = field(default_factory=list)
+    exact_metadata_match_fields: List[str] = field(default_factory=list)
     semantic_mapping: Dict[str, str] = field(default_factory=dict)
     field_descriptions: Dict[str, str] = field(default_factory=dict)
     filterable_list_fields: List[str] = field(default_factory=list)
@@ -87,6 +89,9 @@ def _parse_fields_data(data: Any, path: Path) -> FieldsConfig:
     return FieldsConfig(
         extraction_fields=_require_str_list(data, "extraction_fields", path),
         metadata_fields=_require_str_list(data, "metadata_fields", path),
+        exact_metadata_match_fields=_require_str_list(
+            data, "exact_metadata_match_fields", path
+        ),
         semantic_mapping=_require_str_dict(data, "semantic_mapping", path),
         field_descriptions=_require_str_dict(data, "field_descriptions", path),
         filterable_list_fields=_require_str_list(

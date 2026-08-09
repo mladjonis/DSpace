@@ -1,8 +1,9 @@
+from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple
-from __future__ import annotations
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
+from services.rag.gating import arm_status_from_result, not_run_arm
 from services.rag.scoring import (
     aggregate_parent_score,
     hybrid_search_results,
@@ -11,6 +12,8 @@ from services.rag.scoring import (
 )
 
 logger = logging.getLogger(__name__)
+
+_STABLE_PAGINATION_WINDOW_PAGES = 3
 
 
 class Retriever(RagComponent):
@@ -26,8 +29,10 @@ class Retriever(RagComponent):
 
         parent_order: List[str] = []
         matched_by_parent: Dict[str, Dict[int, float]] = {}
+        raw_chunks_by_parent: Dict[str, Dict[int, Dict[str, Any]]] = {}
         parent_best_similarity: Dict[str, float] = {}
         parent_first_metadata: Dict[str, Dict[str, Any]] = {}
+        raw_ids = search_results.get("ids") or []
 
         for i in range(n_chunks):
             metadata = search_results["metadatas"][i]
@@ -44,7 +49,14 @@ class Retriever(RagComponent):
                 parent_first_metadata[pid] = dict(metadata)
 
             chunk_index = metadata.get("chunk_index", 0)
-            matched_by_parent[pid][int(chunk_index)] = similarity_score
+            chunk_index = int(chunk_index)
+            matched_by_parent[pid][chunk_index] = similarity_score
+            raw_chunks_by_parent.setdefault(pid, {})[chunk_index] = {
+                "id": raw_ids[i] if i < len(raw_ids) else None,
+                "document": search_results["documents"][i],
+                "metadata": metadata,
+                "chunk_index": chunk_index,
+            }
             if similarity_score > parent_best_similarity[pid]:
                 parent_best_similarity[pid] = similarity_score
 
@@ -75,6 +87,11 @@ class Retriever(RagComponent):
                             "chunk_index": chunk_data["metadata"].get("chunk_index", 0),
                         }
                     ]
+
+            if not chunk_data_list:
+                chunk_data_list = list(
+                    raw_chunks_by_parent.get(parent_doc_id, {}).values()
+                )
 
             if not chunk_data_list:
                 continue
@@ -149,9 +166,18 @@ class Retriever(RagComponent):
         page_span: int,
         score_threshold: Optional[float],
         metadata_filters: Optional[Dict[str, Any]],
-    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int]:
+    ) -> Tuple[
+        Dict[str, Any],
+        List[Dict[str, Any]],
+        int,
+        Dict[str, Dict[str, Any]],
+    ]:
         retrieval = self._config.retrieval
-        candidate_vector = max(retrieval.hybrid_vector_results, page_span * 3)
+        candidate_vector = max(
+            retrieval.hybrid_vector_results,
+            page_span * 3,
+            self.vector_db_service.get_count(),
+        )
         candidate_bm25 = max(retrieval.hybrid_bm25_results, page_span * 2)
 
         vector_results = self.vector_db_service.query(
@@ -168,33 +194,65 @@ class Retriever(RagComponent):
             query_fields=retrieval.solr_bm25_query_fields,
             metadata_filters=metadata_filters,
         )
-        bm25_results = bm25_response.get("results", [])
-        bm25_num_found = int(bm25_response.get("num_found", len(bm25_results)))
+        bm25_results = bm25_response.get("results") or []
+        bm25_num_found = int(
+            bm25_response.get("num_found")
+            if bm25_response.get("num_found") is not None
+            else len(bm25_results)
+        )
+        if bm25_num_found > candidate_bm25:
+            candidate_bm25 = bm25_num_found
+            bm25_response = self.solr_service.keyword_search(
+                query=user_query,
+                num_results=candidate_bm25,
+                query_fields=retrieval.solr_bm25_query_fields,
+                metadata_filters=metadata_filters,
+            )
+            bm25_results = bm25_response.get("results") or []
+            bm25_num_found = int(
+                bm25_response.get("num_found")
+                if bm25_response.get("num_found") is not None
+                else len(bm25_results)
+            )
+        arm_status = {
+            "dense": arm_status_from_result(vector_results, "documents"),
+            "lexical": arm_status_from_result(bm25_response, "results"),
+            "filter": not_run_arm(),
+        }
 
         logger.info(
             "Hybrid search: %d vector chunks, %d BM25 docs (num_found=%d)",
-            len(vector_results["documents"]),
+            len(vector_results.get("documents") or []),
             len(bm25_results),
             bm25_num_found,
         )
-        return vector_results, bm25_results, bm25_num_found
+        return vector_results, bm25_results, bm25_num_found, arm_status
 
     def _rank_parents(
         self,
         vector_results: Dict[str, Any],
         bm25_results: List[Dict[str, Any]],
-    ) -> Tuple[List[str], Dict[str, float], Dict[str, List[int]]]:
+    ) -> Tuple[
+        List[str],
+        Dict[str, float],
+        Dict[str, List[int]],
+        List[Dict[str, Any]],
+    ]:
         retrieval = self._config.retrieval
 
         parent_chunk_scores: Dict[str, List[float]] = {}
         parent_to_chunks: Dict[str, List[int]] = {}
-        for i, metadata in enumerate(vector_results["metadatas"]):
+        vector_metadatas = vector_results.get("metadatas") or []
+        vector_scores = vector_results.get("similarity_scores") or []
+        for i, metadata in enumerate(vector_metadatas):
+            if i >= len(vector_scores):
+                break
             pid = parent_from_metadata(metadata)
             if not pid:
                 continue
             parent_to_chunks.setdefault(pid, []).append(i)
             parent_chunk_scores.setdefault(pid, []).append(
-                float(vector_results["similarity_scores"][i])
+                float(vector_scores[i])
             )
 
         strategy = retrieval.parent_aggregation_strategy
@@ -203,11 +261,16 @@ class Retriever(RagComponent):
             pid: aggregate_parent_score(scores, strategy, top_k)
             for pid, scores in parent_chunk_scores.items()
         }
+        parent_dense_gate_score = {
+            pid: max(scores) for pid, scores in parent_chunk_scores.items() if scores
+        }
 
         vector_ranked = sorted(
             parent_vector_score.keys(),
-            key=lambda p: parent_vector_score[p],
-            reverse=True,
+            key=lambda parent: (
+                -parent_vector_score[parent],
+                str(parent),
+            ),
         )
         vector_rank_map = {pid: rank for rank, pid in enumerate(vector_ranked, 1)}
 
@@ -220,7 +283,19 @@ class Retriever(RagComponent):
             gated_bm25 = [
                 r for r in bm25_results if float(r.get("score", 0.0)) >= cutoff
             ]
-        bm25_rank_map = {r["doc_id"]: rank for rank, r in enumerate(gated_bm25, 1)}
+        gated_bm25 = sorted(
+            gated_bm25,
+            key=lambda result: (
+                -float(result.get("score", 0.0)),
+                str(result["doc_id"]),
+            ),
+        )
+        bm25_rank_map = {
+            r["doc_id"]: rank for rank, r in enumerate(gated_bm25, 1)
+        }
+        bm25_score_map = {
+            str(r["doc_id"]): float(r.get("score", 0.0)) for r in gated_bm25
+        }
 
         k = retrieval.rrf_k
         all_parent_ids = set(vector_rank_map.keys()) | set(bm25_rank_map.keys())
@@ -233,19 +308,44 @@ class Retriever(RagComponent):
                 rrf += 1.0 / (k + bm25_rank_map[parent_id])
             doc_rrf_scores[parent_id] = rrf
 
-        sorted_parents = sorted(
-            doc_rrf_scores.keys(),
-            key=lambda p: doc_rrf_scores[p],
-            reverse=True,
+        ranked_parents = sorted(
+            doc_rrf_scores,
+            key=lambda parent: (
+                -doc_rrf_scores[parent],
+                vector_rank_map.get(parent, float("inf")),
+                bm25_rank_map.get(parent, float("inf")),
+                str(parent),
+            ),
         )
 
+        sorted_parents = ranked_parents
         gap_ratio = retrieval.hybrid_parent_gap_cutoff_ratio
         if gap_ratio and gap_ratio > 0 and len(sorted_parents) > 1:
             sorted_parents = trim_parents_by_score_gap(
                 sorted_parents, doc_rrf_scores, gap_ratio
             )
 
-        return sorted_parents, doc_rrf_scores, parent_to_chunks
+        parent_evidence: List[Dict[str, Any]] = []
+        for parent_id in ranked_parents:
+            arms: List[str] = []
+            if parent_id in vector_rank_map:
+                arms.append("dense")
+            if parent_id in bm25_rank_map:
+                arms.append("lexical")
+            parent_evidence.append(
+                {
+                    "parent_id": parent_id,
+                    "dense_score": parent_dense_gate_score.get(parent_id),
+                    "dense_ranking_score": parent_vector_score.get(parent_id),
+                    "dense_rank": vector_rank_map.get(parent_id),
+                    "lexical_score": bm25_score_map.get(parent_id),
+                    "lexical_rank": bm25_rank_map.get(parent_id),
+                    "rrf_score": doc_rrf_scores[parent_id],
+                    "arms": arms,
+                }
+            )
+
+        return sorted_parents, doc_rrf_scores, parent_to_chunks, parent_evidence
 
     def _assemble_hybrid_page(
         self,
@@ -284,10 +384,19 @@ class Retriever(RagComponent):
             rrf_score = doc_rrf_scores[parent_id]
             if parent_id in parent_to_chunks:
                 for chunk_idx in parent_to_chunks[parent_id]:
-                    all_documents.append(vector_results["documents"][chunk_idx])
+                    documents = vector_results.get("documents") or []
+                    metadatas = vector_results.get("metadatas") or []
+                    ids = vector_results.get("ids") or []
+                    if (
+                        chunk_idx >= len(documents)
+                        or chunk_idx >= len(metadatas)
+                        or chunk_idx >= len(ids)
+                    ):
+                        continue
+                    all_documents.append(documents[chunk_idx])
                     all_scores.append(rrf_score)
-                    all_metadatas.append(vector_results["metadatas"][chunk_idx])
-                    all_ids.append(vector_results["ids"][chunk_idx])
+                    all_metadatas.append(metadatas[chunk_idx])
+                    all_ids.append(ids[chunk_idx])
             elif parent_id in bm25_only_chunks:
                 for chunk in bm25_only_chunks[parent_id]:
                     all_documents.append(chunk["document"])
@@ -306,8 +415,13 @@ class Retriever(RagComponent):
         score_threshold: Optional[float] = None,
         metadata_filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        page_span = offset + n_results
-        vector_results, bm25_results, bm25_num_found = self._fetch_hybrid_candidates(
+        page_span = n_results * _STABLE_PAGINATION_WINDOW_PAGES
+        (
+            vector_results,
+            bm25_results,
+            bm25_num_found,
+            arm_status,
+        ) = self._fetch_hybrid_candidates(
             query_embedding=query_embedding,
             user_query=user_query,
             page_span=page_span,
@@ -315,17 +429,27 @@ class Retriever(RagComponent):
             metadata_filters=metadata_filters,
         )
 
-        sorted_parents, doc_rrf_scores, parent_to_chunks = self._rank_parents(
-            vector_results, bm25_results
-        )
+        (
+            sorted_parents,
+            doc_rrf_scores,
+            parent_to_chunks,
+            parent_evidence,
+        ) = self._rank_parents(vector_results, bm25_results)
 
         page_parents = sorted_parents[offset : offset + n_results]
+        retrieval_evidence = {
+            "mode": "hybrid",
+            "arms": arm_status,
+            "parents": parent_evidence,
+            "served_parent_ids": page_parents,
+        }
         if not page_parents:
             return hybrid_search_results(
                 offset=offset,
                 limit=n_results,
                 total_parents=len(sorted_parents),
                 bm25_num_found=bm25_num_found,
+                retrieval_evidence=retrieval_evidence,
             )
 
         all_documents, all_scores, all_metadatas, all_ids = self._assemble_hybrid_page(
@@ -334,6 +458,33 @@ class Retriever(RagComponent):
             parent_to_chunks=parent_to_chunks,
             vector_results=vector_results,
         )
+        served_parent_ids = list(
+            dict.fromkeys(
+                parent
+                for metadata in all_metadatas
+                if (parent := parent_from_metadata(metadata))
+            )
+        )
+        retrieval_evidence["served_parent_ids"] = served_parent_ids
+        if page_parents and not served_parent_ids:
+            if any(parent in parent_to_chunks for parent in page_parents):
+                retrieval_evidence["arms"]["dense"] = {
+                    **retrieval_evidence["arms"]["dense"],
+                    "status": "error",
+                    "error": {
+                        "type": "ParentMaterializationError",
+                        "message": "Dense candidates could not be materialized",
+                    },
+                }
+            if any(parent not in parent_to_chunks for parent in page_parents):
+                retrieval_evidence["arms"]["lexical"] = {
+                    **retrieval_evidence["arms"]["lexical"],
+                    "status": "error",
+                    "error": {
+                        "type": "ParentMaterializationError",
+                        "message": "Lexical candidates could not be materialized",
+                    },
+                }
 
         return hybrid_search_results(
             offset=offset,
@@ -344,4 +495,5 @@ class Retriever(RagComponent):
             similarity_scores=all_scores,
             metadatas=all_metadatas,
             ids=all_ids,
+            retrieval_evidence=retrieval_evidence,
         )

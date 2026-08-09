@@ -18,6 +18,11 @@ from qdrant_client.models import (
     VectorParams,
 )
 from config import AppConfig, FieldsConfig
+from services.filter_normalization import (
+    DATE_FILTER_FIELDS,
+    normalize_metadata_filters,
+)
+from services.search_contract import serialize_search_error, status_for_hits
 
 logger = logging.getLogger(__name__)
 
@@ -424,15 +429,41 @@ class VectorDBService:
             return None
         return Filter(should=or_conditions)
 
+    def _build_date_condition(self, field: str, value: Any) -> Optional[Any]:
+        if isinstance(value, dict) and ("from" in value or "to" in value):
+            return self._build_range_condition(field, value)
+        if isinstance(value, list):
+            alternatives: List[Any] = []
+            for item in value:
+                if item is None or item == "":
+                    continue
+                if isinstance(item, dict) and ("from" in item or "to" in item):
+                    condition = self._build_range_condition(field, item)
+                elif isinstance(item, str):
+                    condition = self._build_string_condition(field, item)
+                else:
+                    condition = self._build_value_condition(field, item)
+                if condition is not None:
+                    alternatives.append(condition)
+            return Filter(should=alternatives) if alternatives else None
+        if isinstance(value, str):
+            return self._build_string_condition(field, value)
+        return self._build_value_condition(field, value)
+
     def _build_qdrant_filter(
         self, metadata_filters: Dict[str, Any]
     ) -> Optional[Filter]:
         must_conditions: List[Any] = []
-        for field, value in metadata_filters.items():
+        normalized_filters = normalize_metadata_filters(metadata_filters)
+        for field, value in normalized_filters.items():
             if not value:
                 continue
 
-            if isinstance(value, dict) and ("from" in value or "to" in value):
+            if field in DATE_FILTER_FIELDS:
+                cond = self._build_date_condition(field, value)
+                if cond:
+                    must_conditions.append(cond)
+            elif isinstance(value, dict) and ("from" in value or "to" in value):
                 cond = self._build_range_condition(field, value)
                 if cond:
                     must_conditions.append(cond)
@@ -456,7 +487,6 @@ class VectorDBService:
         solr_ids: List[str],
         metadatas: Optional[List[Dict[str, Any]]] = None,
     ) -> bool:
-
         try:
             if metadatas is None:
                 metadatas = [{} for _ in range(len(content_data))]
@@ -503,10 +533,12 @@ class VectorDBService:
         score_threshold: Optional[float] = None,  # min cosine similarity 0-1
         metadata_filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        normalized_filters: Dict[str, Any] = {}
         try:
+            normalized_filters = normalize_metadata_filters(metadata_filters)
             qdrant_filter = None
-            if metadata_filters:
-                qdrant_filter = self._build_qdrant_filter(metadata_filters)
+            if normalized_filters:
+                qdrant_filter = self._build_qdrant_filter(normalized_filters)
 
             logger.debug("query: qdrant_filter=%s", qdrant_filter)
 
@@ -550,6 +582,9 @@ class VectorDBService:
                 "offset": offset,
                 "limit": n_results,
                 "total_fetched": len(documents),
+                "normalized_filters": normalized_filters,
+                "status": status_for_hits(len(documents)),
+                "error": None,
             }
         except Exception as e:
             logger.error("Error querying vector database: %s", e, exc_info=True)
@@ -561,6 +596,9 @@ class VectorDBService:
                 "offset": offset,
                 "limit": n_results,
                 "total_fetched": 0,
+                "normalized_filters": normalized_filters,
+                "status": "error",
+                "error": serialize_search_error(e),
             }
 
     def query_by_filter(
@@ -569,10 +607,12 @@ class VectorDBService:
         offset: int = 0,
         metadata_filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        normalized_filters: Dict[str, Any] = {}
         try:
+            normalized_filters = normalize_metadata_filters(metadata_filters)
             qdrant_filter = None
-            if metadata_filters:
-                qdrant_filter = self._build_qdrant_filter(metadata_filters)
+            if normalized_filters:
+                qdrant_filter = self._build_qdrant_filter(normalized_filters)
 
             logger.debug("query_by_filter: qdrant_filter=%s", qdrant_filter)
 
@@ -588,6 +628,9 @@ class VectorDBService:
                     "total_fetched": 0,
                     "has_more": False,
                     "total_matching": 0,
+                    "normalized_filters": normalized_filters,
+                    "status": "zero_hits",
+                    "error": None,
                 }
 
             count_result = self.client.count(
@@ -651,6 +694,9 @@ class VectorDBService:
                 "total_fetched": len(documents),
                 "has_more": has_more,
                 "total_matching": total_matching,
+                "normalized_filters": normalized_filters,
+                "status": status_for_hits(total_matching),
+                "error": None,
             }
         except Exception as e:
             logger.error("Error in query_by_filter: %s", e, exc_info=True)
@@ -664,6 +710,9 @@ class VectorDBService:
                 "total_fetched": 0,
                 "has_more": False,
                 "total_matching": 0,
+                "normalized_filters": normalized_filters,
+                "status": "error",
+                "error": serialize_search_error(e),
             }
 
     def get_by_solr_id(self, solr_id: str) -> Optional[Dict[str, Any]]:

@@ -274,12 +274,11 @@ OUTPUT FORMAT (JSON only):
                 valid_filters[field] = str(value).strip()
         
         result['filters'] = valid_filters
-        
+
         if not result['filters']:
             result['has_filters'] = False
 
         if not result.get('use_semantic_ranking') and result.get('has_filters'):
             result['semantic_query'] = ''
-        
+
         return result
-    

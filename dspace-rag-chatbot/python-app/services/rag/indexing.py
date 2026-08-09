@@ -1,7 +1,7 @@
+from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
-from __future__ import annotations
 from api.schemas import IndexReport
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
