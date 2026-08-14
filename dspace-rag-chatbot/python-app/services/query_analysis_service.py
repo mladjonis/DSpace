@@ -84,7 +84,10 @@ class QueryAnalysisService:
                     "Query analysis cache hit for: %s...",
                     original_query[:50],
                 )
-                return cached
+                return self._validate_and_normalize_result(
+                    cached,
+                    original_query,
+                )
 
         system_prompt = f"""You are a query analysis assistant for a document repository search system.
 Your task is to analyze user queries and extract metadata filters.
@@ -309,7 +312,10 @@ OUTPUT FORMAT (JSON only):
                 if cleaned_value is not None:
                     valid_filters[field] = cleaned_value
 
-        raw_retrieval_query = result.get("retrieval_query")
+        raw_retrieval_query = result.get(
+            "retrieval_query",
+            result.get("semantic_query"),
+        )
         retrieval_query = (
             raw_retrieval_query.strip()
             if isinstance(raw_retrieval_query, str)
