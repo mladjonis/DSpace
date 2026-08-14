@@ -1,6 +1,8 @@
 from __future__ import annotations
+
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
 from services.rag.gating import arm_status_from_result, not_run_arm
@@ -8,7 +10,6 @@ from services.rag.scoring import (
     aggregate_parent_score,
     hybrid_search_results,
     parent_from_metadata,
-    trim_parents_by_score_gap,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,24 @@ class Retriever(RagComponent):
         aggregated_docs.sort(key=lambda x: x["similarity_score"], reverse=True)
         return aggregated_docs
 
+    def _result_window_capacity(self) -> int:
+        retrieval = self._config.retrieval
+        window_pages = max(
+            1,
+            int(
+                getattr(
+                    retrieval,
+                    "hybrid_result_window_pages",
+                    _STABLE_PAGINATION_WINDOW_PAGES,
+                )
+            ),
+        )
+        page_size = max(
+            1,
+            int(getattr(retrieval, "default_page_size", 10)),
+        )
+        return page_size * window_pages
+
     def _fetch_hybrid_candidates(
         self,
         query_embedding: List[float],
@@ -173,65 +192,49 @@ class Retriever(RagComponent):
         Dict[str, Dict[str, Any]],
     ]:
         retrieval = self._config.retrieval
-        candidate_vector = max(
-            retrieval.hybrid_vector_results,
-            page_span * 3,
-            self.vector_db_service.get_count(),
-        )
-        candidate_bm25 = max(retrieval.hybrid_bm25_results, page_span * 2)
+        vector_limit = max(retrieval.hybrid_vector_results, page_span * 3)
+        lexical_limit = max(retrieval.hybrid_bm25_results, page_span * 2)
 
         vector_results = self.vector_db_service.query(
             query_embedding=query_embedding,
-            n_results=candidate_vector,
+            n_results=vector_limit,
             offset=0,
             score_threshold=score_threshold,
             metadata_filters=metadata_filters,
         )
-
-        bm25_response = self.solr_service.keyword_search(
+        lexical_response = self.solr_service.keyword_search(
             query=user_query,
-            num_results=candidate_bm25,
+            num_results=lexical_limit,
             query_fields=retrieval.solr_bm25_query_fields,
             metadata_filters=metadata_filters,
         )
-        bm25_results = bm25_response.get("results") or []
-        bm25_num_found = int(
-            bm25_response.get("num_found")
-            if bm25_response.get("num_found") is not None
-            else len(bm25_results)
+        lexical_results = lexical_response.get("results") or []
+        lexical_num_found = int(
+            lexical_response.get("num_found")
+            if lexical_response.get("num_found") is not None
+            else len(lexical_results)
         )
-        if bm25_num_found > candidate_bm25:
-            candidate_bm25 = bm25_num_found
-            bm25_response = self.solr_service.keyword_search(
-                query=user_query,
-                num_results=candidate_bm25,
-                query_fields=retrieval.solr_bm25_query_fields,
-                metadata_filters=metadata_filters,
-            )
-            bm25_results = bm25_response.get("results") or []
-            bm25_num_found = int(
-                bm25_response.get("num_found")
-                if bm25_response.get("num_found") is not None
-                else len(bm25_results)
-            )
-        arm_status = {
+
+        arms = {
             "dense": arm_status_from_result(vector_results, "documents"),
-            "lexical": arm_status_from_result(bm25_response, "results"),
+            "lexical": arm_status_from_result(lexical_response, "results"),
             "filter": not_run_arm(),
         }
+        dense_returned = len(vector_results.get("documents") or [])
+        arms["dense"]["saturated"] = dense_returned >= vector_limit
+        arms["lexical"]["saturated"] = lexical_num_found > len(lexical_results)
 
         logger.info(
-            "Hybrid search: %d vector chunks, %d BM25 docs (num_found=%d)",
-            len(vector_results.get("documents") or []),
-            len(bm25_results),
-            bm25_num_found,
+            "Hybrid search returned %d vector chunks and %d lexical Items",
+            dense_returned,
+            len(lexical_results),
         )
-        return vector_results, bm25_results, bm25_num_found, arm_status
+        return vector_results, lexical_results, lexical_num_found, arms
 
     def _rank_parents(
         self,
         vector_results: Dict[str, Any],
-        bm25_results: List[Dict[str, Any]],
+        lexical_results: List[Dict[str, Any]],
     ) -> Tuple[
         List[str],
         Dict[str, float],
@@ -244,167 +247,246 @@ class Retriever(RagComponent):
         parent_to_chunks: Dict[str, List[int]] = {}
         vector_metadatas = vector_results.get("metadatas") or []
         vector_scores = vector_results.get("similarity_scores") or []
-        for i, metadata in enumerate(vector_metadatas):
-            if i >= len(vector_scores):
+        for index, metadata in enumerate(vector_metadatas):
+            if index >= len(vector_scores):
                 break
-            pid = parent_from_metadata(metadata)
-            if not pid:
+            parent_id = parent_from_metadata(metadata)
+            if not parent_id:
                 continue
-            parent_to_chunks.setdefault(pid, []).append(i)
-            parent_chunk_scores.setdefault(pid, []).append(
-                float(vector_scores[i])
+            parent_to_chunks.setdefault(parent_id, []).append(index)
+            parent_chunk_scores.setdefault(parent_id, []).append(
+                float(vector_scores[index])
             )
 
-        strategy = retrieval.parent_aggregation_strategy
-        top_k = max(1, retrieval.parent_aggregation_top_k)
-        parent_vector_score = {
-            pid: aggregate_parent_score(scores, strategy, top_k)
-            for pid, scores in parent_chunk_scores.items()
+        aggregation_strategy = retrieval.parent_aggregation_strategy
+        aggregation_top_k = max(1, retrieval.parent_aggregation_top_k)
+        dense_ranking_scores = {
+            parent_id: aggregate_parent_score(
+                scores, aggregation_strategy, aggregation_top_k
+            )
+            for parent_id, scores in parent_chunk_scores.items()
         }
-        parent_dense_gate_score = {
-            pid: max(scores) for pid, scores in parent_chunk_scores.items() if scores
+        dense_gate_scores = {
+            parent_id: max(scores)
+            for parent_id, scores in parent_chunk_scores.items()
+            if scores
         }
 
-        vector_ranked = sorted(
-            parent_vector_score.keys(),
-            key=lambda parent: (
-                -parent_vector_score[parent],
-                str(parent),
+        dense_ranked = sorted(
+            dense_ranking_scores,
+            key=lambda parent_id: (
+                -dense_ranking_scores[parent_id],
+                parent_id,
             ),
         )
-        vector_rank_map = {pid: rank for rank, pid in enumerate(vector_ranked, 1)}
+        dense_ranks = {
+            parent_id: rank for rank, parent_id in enumerate(dense_ranked, 1)
+        }
 
-        #TODO: check this, will be reworked probably
-        min_ratio = retrieval.hybrid_bm25_min_score_ratio
-        gated_bm25 = bm25_results
-        if min_ratio and min_ratio > 0 and bm25_results:
-            top_bm25 = max(float(r.get("score", 0.0)) for r in bm25_results)
-            cutoff = top_bm25 * min_ratio
-            gated_bm25 = [
-                r for r in bm25_results if float(r.get("score", 0.0)) >= cutoff
+        minimum_ratio = retrieval.hybrid_bm25_min_score_ratio
+        gated_lexical = lexical_results
+        if minimum_ratio and minimum_ratio > 0 and lexical_results:
+            top_score = max(float(row.get("score", 0.0)) for row in lexical_results)
+            minimum_score = top_score * minimum_ratio
+            gated_lexical = [
+                row
+                for row in lexical_results
+                if float(row.get("score", 0.0)) >= minimum_score
             ]
-        gated_bm25 = sorted(
-            gated_bm25,
-            key=lambda result: (
-                -float(result.get("score", 0.0)),
-                str(result["doc_id"]),
-            ),
+
+        lexical_scores: Dict[str, float] = {}
+        for row in gated_lexical:
+            parent_id = str(row.get("doc_id") or "")
+            if not parent_id:
+                continue
+            score = float(row.get("score", 0.0))
+            lexical_scores[parent_id] = max(
+                score,
+                lexical_scores.get(parent_id, float("-inf")),
+            )
+
+        lexical_ranked = sorted(
+            lexical_scores,
+            key=lambda parent_id: (-lexical_scores[parent_id], parent_id),
         )
-        bm25_rank_map = {
-            r["doc_id"]: rank for rank, r in enumerate(gated_bm25, 1)
-        }
-        bm25_score_map = {
-            str(r["doc_id"]): float(r.get("score", 0.0)) for r in gated_bm25
+        lexical_ranks = {
+            parent_id: rank for rank, parent_id in enumerate(lexical_ranked, 1)
         }
 
-        k = retrieval.rrf_k
-        all_parent_ids = set(vector_rank_map.keys()) | set(bm25_rank_map.keys())
-        doc_rrf_scores: Dict[str, float] = {}
-        for parent_id in all_parent_ids:
-            rrf = 0.0
-            if parent_id in vector_rank_map:
-                rrf += 1.0 / (k + vector_rank_map[parent_id])
-            if parent_id in bm25_rank_map:
-                rrf += 1.0 / (k + bm25_rank_map[parent_id])
-            doc_rrf_scores[parent_id] = rrf
+        rrf_k = retrieval.rrf_k
+        rrf_scores: Dict[str, float] = {}
+        for parent_id in set(dense_ranks) | set(lexical_ranks):
+            score = 0.0
+            if parent_id in dense_ranks:
+                score += 1.0 / (rrf_k + dense_ranks[parent_id])
+            if parent_id in lexical_ranks:
+                score += 1.0 / (rrf_k + lexical_ranks[parent_id])
+            rrf_scores[parent_id] = score
 
         ranked_parents = sorted(
-            doc_rrf_scores,
-            key=lambda parent: (
-                -doc_rrf_scores[parent],
-                vector_rank_map.get(parent, float("inf")),
-                bm25_rank_map.get(parent, float("inf")),
-                str(parent),
+            rrf_scores,
+            key=lambda parent_id: (
+                -rrf_scores[parent_id],
+                dense_ranks.get(parent_id, float("inf")),
+                lexical_ranks.get(parent_id, float("inf")),
+                parent_id,
             ),
         )
-
-        sorted_parents = ranked_parents
-        gap_ratio = retrieval.hybrid_parent_gap_cutoff_ratio
-        if gap_ratio and gap_ratio > 0 and len(sorted_parents) > 1:
-            sorted_parents = trim_parents_by_score_gap(
-                sorted_parents, doc_rrf_scores, gap_ratio
-            )
 
         parent_evidence: List[Dict[str, Any]] = []
         for parent_id in ranked_parents:
             arms: List[str] = []
-            if parent_id in vector_rank_map:
+            if parent_id in dense_ranks:
                 arms.append("dense")
-            if parent_id in bm25_rank_map:
+            if parent_id in lexical_ranks:
                 arms.append("lexical")
             parent_evidence.append(
                 {
                     "parent_id": parent_id,
-                    "dense_score": parent_dense_gate_score.get(parent_id),
-                    "dense_ranking_score": parent_vector_score.get(parent_id),
-                    "dense_rank": vector_rank_map.get(parent_id),
-                    "lexical_score": bm25_score_map.get(parent_id),
-                    "lexical_rank": bm25_rank_map.get(parent_id),
-                    "rrf_score": doc_rrf_scores[parent_id],
+                    "dense_score": dense_gate_scores.get(parent_id),
+                    "dense_ranking_score": dense_ranking_scores.get(parent_id),
+                    "dense_rank": dense_ranks.get(parent_id),
+                    "lexical_score": lexical_scores.get(parent_id),
+                    "lexical_rank": lexical_ranks.get(parent_id),
+                    "rrf_score": rrf_scores[parent_id],
                     "arms": arms,
                 }
             )
 
-        return sorted_parents, doc_rrf_scores, parent_to_chunks, parent_evidence
+        return ranked_parents, rrf_scores, parent_to_chunks, parent_evidence
 
-    def _assemble_hybrid_page(
+    def _materialize_parent_window(
         self,
-        page_parents: List[str],
-        doc_rrf_scores: Dict[str, float],
+        ranked_parent_ids: List[str],
+        rrf_scores: Dict[str, float],
         parent_to_chunks: Dict[str, List[int]],
+        lexical_parent_ids: Set[str],
         vector_results: Dict[str, Any],
-    ) -> Tuple[List[str], List[float], List[Dict[str, Any]], List[str]]:
+    ) -> Tuple[List[Dict[str, Any]], Set[str], bool]:
         retrieval = self._config.retrieval
-
-        bm25_only_parents: List[str] = [
-            pid for pid in page_parents if pid not in parent_to_chunks
+        lexical_only = [
+            parent_id
+            for parent_id in ranked_parent_ids
+            if parent_id not in parent_to_chunks
         ]
-        cap = retrieval.bm25_only_parent_cap
-        if cap > 0 and len(bm25_only_parents) > cap:
-            logger.info(
-                "BM25-only parents on this page (%d) exceed cap (%d); "
-                "chunks will only be fetched for the first %d",
-                len(bm25_only_parents),
-                cap,
-                cap,
-            )
-            bm25_only_parents = bm25_only_parents[:cap]
+        lexical_cap = int(retrieval.bm25_only_parent_cap)
+        lexical_was_capped = lexical_cap > 0 and len(lexical_only) > lexical_cap
+        if lexical_cap > 0:
+            lexical_only = lexical_only[:lexical_cap]
 
-        bm25_only_chunks = self.vector_db_service.get_chunks_by_parent_ids(
-            parent_doc_ids=bm25_only_parents,
-            chunks_per_parent=retrieval.bm25_chunks_per_parent,
+        allowed_lexical_only = set(lexical_only)
+        eligible_parents = [
+            parent_id
+            for parent_id in ranked_parent_ids
+            if parent_id in parent_to_chunks
+            or parent_id in allowed_lexical_only
+        ]
+
+        documents = vector_results.get("documents") or []
+        metadatas = vector_results.get("metadatas") or []
+        ids = vector_results.get("ids") or []
+        dense_chunks: Dict[str, List[Dict[str, Any]]] = {}
+        for parent_id in eligible_parents:
+            chunks: List[Dict[str, Any]] = []
+            for chunk_index in parent_to_chunks.get(parent_id, []):
+                if chunk_index >= len(documents) or chunk_index >= len(metadatas):
+                    continue
+                chunks.append(
+                    {
+                        "document": documents[chunk_index],
+                        "metadata": metadatas[chunk_index],
+                        "id": (
+                            ids[chunk_index]
+                            if chunk_index < len(ids)
+                            else f"{parent_id}-candidate-{chunk_index}"
+                        ),
+                    }
+                )
+            if chunks:
+                dense_chunks[parent_id] = chunks
+
+        lexical_fallbacks = [
+            parent_id
+            for parent_id in eligible_parents
+            if parent_id in lexical_parent_ids and parent_id not in dense_chunks
+        ]
+        parents_to_fetch = list(dict.fromkeys([*lexical_only, *lexical_fallbacks]))
+        lexical_chunks = (
+            self.vector_db_service.get_chunks_by_parent_ids(
+                parent_doc_ids=parents_to_fetch,
+                chunks_per_parent=retrieval.bm25_chunks_per_parent,
+            )
+            if parents_to_fetch
+            else {}
         )
 
-        all_documents: List[str] = []
-        all_scores: List[float] = []
-        all_metadatas: List[Dict[str, Any]] = []
-        all_ids: List[str] = []
+        materialized: List[Dict[str, Any]] = []
+        unavailable: Set[str] = set()
+        for parent_id in eligible_parents:
+            chunks = dense_chunks.get(parent_id) or list(
+                lexical_chunks.get(parent_id) or []
+            )
+            if not chunks:
+                unavailable.add(parent_id)
+                continue
 
-        for parent_id in page_parents:
-            rrf_score = doc_rrf_scores[parent_id]
-            if parent_id in parent_to_chunks:
-                for chunk_idx in parent_to_chunks[parent_id]:
-                    documents = vector_results.get("documents") or []
-                    metadatas = vector_results.get("metadatas") or []
-                    ids = vector_results.get("ids") or []
-                    if (
-                        chunk_idx >= len(documents)
-                        or chunk_idx >= len(metadatas)
-                        or chunk_idx >= len(ids)
-                    ):
-                        continue
-                    all_documents.append(documents[chunk_idx])
-                    all_scores.append(rrf_score)
-                    all_metadatas.append(metadatas[chunk_idx])
-                    all_ids.append(ids[chunk_idx])
-            elif parent_id in bm25_only_chunks:
-                for chunk in bm25_only_chunks[parent_id]:
-                    all_documents.append(chunk["document"])
-                    all_scores.append(rrf_score)
-                    all_metadatas.append(chunk["metadata"])
-                    all_ids.append(chunk["id"])
+            parent_documents: List[str] = []
+            parent_scores: List[float] = []
+            parent_metadatas: List[Dict[str, Any]] = []
+            parent_ids: List[str] = []
+            for chunk_number, chunk in enumerate(chunks):
+                metadata = dict(chunk.get("metadata") or {})
+                metadata.setdefault("parent_doc_id", parent_id)
+                parent_documents.append(str(chunk.get("document") or ""))
+                parent_scores.append(rrf_scores[parent_id])
+                parent_metadatas.append(metadata)
+                parent_ids.append(
+                    str(
+                        chunk.get("id")
+                        or f"{parent_id}-materialized-{chunk_number}"
+                    )
+                )
 
-        return all_documents, all_scores, all_metadatas, all_ids
+            materialized.append(
+                {
+                    "parent_id": parent_id,
+                    "documents": parent_documents,
+                    "similarity_scores": parent_scores,
+                    "metadatas": parent_metadatas,
+                    "ids": parent_ids,
+                }
+            )
+
+        return materialized, unavailable, lexical_was_capped
+
+    @staticmethod
+    def _flatten_parent_page(
+        parent_page: List[Dict[str, Any]],
+    ) -> Tuple[List[str], List[float], List[Dict[str, Any]], List[str]]:
+        documents: List[str] = []
+        scores: List[float] = []
+        metadatas: List[Dict[str, Any]] = []
+        ids: List[str] = []
+        for parent in parent_page:
+            documents.extend(parent["documents"])
+            scores.extend(parent["similarity_scores"])
+            metadatas.extend(parent["metadatas"])
+            ids.extend(parent["ids"])
+        return documents, scores, metadatas, ids
+
+    @staticmethod
+    def _window_evidence(
+        parent_evidence: List[Dict[str, Any]],
+        result_window: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        evidence_by_parent = {
+            row["parent_id"]: row for row in parent_evidence
+        }
+        return [
+            evidence_by_parent[parent["parent_id"]]
+            for parent in result_window
+            if parent["parent_id"] in evidence_by_parent
+        ]
 
     def hybrid_search(
         self,
@@ -415,70 +497,54 @@ class Retriever(RagComponent):
         score_threshold: Optional[float] = None,
         metadata_filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        page_span = n_results * _STABLE_PAGINATION_WINDOW_PAGES
+        capacity = self._result_window_capacity()
         (
             vector_results,
-            bm25_results,
-            bm25_num_found,
-            arm_status,
+            lexical_results,
+            lexical_num_found,
+            arms,
         ) = self._fetch_hybrid_candidates(
             query_embedding=query_embedding,
             user_query=user_query,
-            page_span=page_span,
+            page_span=capacity,
             score_threshold=score_threshold,
             metadata_filters=metadata_filters,
         )
-
         (
-            sorted_parents,
-            doc_rrf_scores,
+            ranked_parents,
+            rrf_scores,
             parent_to_chunks,
             parent_evidence,
-        ) = self._rank_parents(vector_results, bm25_results)
+        ) = self._rank_parents(vector_results, lexical_results)
 
-        page_parents = sorted_parents[offset : offset + n_results]
-        retrieval_evidence = {
-            "mode": "hybrid",
-            "arms": arm_status,
-            "parents": parent_evidence,
-            "served_parent_ids": page_parents,
+        lexical_parent_ids = {
+            row["parent_id"]
+            for row in parent_evidence
+            if "lexical" in row["arms"]
         }
-        if not page_parents:
-            return hybrid_search_results(
-                offset=offset,
-                limit=n_results,
-                total_parents=len(sorted_parents),
-                bm25_num_found=bm25_num_found,
-                retrieval_evidence=retrieval_evidence,
+        materialized, unavailable, lexical_was_capped = (
+            self._materialize_parent_window(
+                ranked_parent_ids=ranked_parents,
+                rrf_scores=rrf_scores,
+                parent_to_chunks=parent_to_chunks,
+                lexical_parent_ids=lexical_parent_ids,
+                vector_results=vector_results,
             )
+        )
 
-        all_documents, all_scores, all_metadatas, all_ids = self._assemble_hybrid_page(
-            page_parents=page_parents,
-            doc_rrf_scores=doc_rrf_scores,
-            parent_to_chunks=parent_to_chunks,
-            vector_results=vector_results,
-        )
-        served_parent_ids = list(
-            dict.fromkeys(
-                parent
-                for metadata in all_metadatas
-                if (parent := parent_from_metadata(metadata))
-            )
-        )
-        retrieval_evidence["served_parent_ids"] = served_parent_ids
-        if page_parents and not served_parent_ids:
-            if any(parent in parent_to_chunks for parent in page_parents):
-                retrieval_evidence["arms"]["dense"] = {
-                    **retrieval_evidence["arms"]["dense"],
+        if unavailable:
+            if any(parent_id in parent_to_chunks for parent_id in unavailable):
+                arms["dense"] = {
+                    **arms["dense"],
                     "status": "error",
                     "error": {
                         "type": "ParentMaterializationError",
                         "message": "Dense candidates could not be materialized",
                     },
                 }
-            if any(parent not in parent_to_chunks for parent in page_parents):
-                retrieval_evidence["arms"]["lexical"] = {
-                    **retrieval_evidence["arms"]["lexical"],
+            if any(parent_id not in parent_to_chunks for parent_id in unavailable):
+                arms["lexical"] = {
+                    **arms["lexical"],
                     "status": "error",
                     "error": {
                         "type": "ParentMaterializationError",
@@ -486,14 +552,136 @@ class Retriever(RagComponent):
                     },
                 }
 
-        return hybrid_search_results(
+        window_was_truncated = len(materialized) > capacity
+        result_window = materialized[:capacity]
+        approximate = bool(
+            arms["dense"].get("saturated")
+            or arms["lexical"].get("saturated")
+            or lexical_was_capped
+            or unavailable
+            or window_was_truncated
+            or any(arm.get("status") == "error" for arm in arms.values())
+        )
+
+        parent_page = result_window[offset : offset + n_results]
+        served_parent_ids = [parent["parent_id"] for parent in parent_page]
+        documents, scores, metadatas, ids = self._flatten_parent_page(parent_page)
+        retrieval_evidence = {
+            "mode": "hybrid",
+            "arms": arms,
+            "parents": self._window_evidence(parent_evidence, result_window),
+            "served_parent_ids": served_parent_ids,
+        }
+        result = hybrid_search_results(
             offset=offset,
             limit=n_results,
-            total_parents=len(sorted_parents),
-            bm25_num_found=bm25_num_found,
-            documents=all_documents,
-            similarity_scores=all_scores,
-            metadatas=all_metadatas,
-            ids=all_ids,
+            total_parents=len(result_window),
+            bm25_num_found=lexical_num_found,
+            documents=documents,
+            similarity_scores=scores,
+            metadatas=metadatas,
+            ids=ids,
             retrieval_evidence=retrieval_evidence,
         )
+        result["total_results_is_approximate"] = approximate
+        return result
+
+    def vector_search(
+        self,
+        query_embedding: List[float],
+        n_results: int,
+        offset: int = 0,
+        score_threshold: Optional[float] = None,
+        metadata_filters: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Serve vector-only results through the same stable Item window."""
+
+        retrieval = self._config.retrieval
+        capacity = self._result_window_capacity()
+        candidate_limit = max(retrieval.hybrid_vector_results, capacity * 3)
+        vector_results = self.vector_db_service.query(
+            query_embedding=query_embedding,
+            n_results=candidate_limit,
+            offset=0,
+            score_threshold=score_threshold,
+            metadata_filters=metadata_filters,
+        )
+        arms = {
+            "dense": arm_status_from_result(vector_results, "documents"),
+            "lexical": not_run_arm(),
+            "filter": not_run_arm(),
+        }
+        dense_returned = len(vector_results.get("documents") or [])
+        arms["dense"]["saturated"] = dense_returned >= candidate_limit
+
+        (
+            ranked_parents,
+            rrf_scores,
+            parent_to_chunks,
+            parent_evidence,
+        ) = self._rank_parents(vector_results, [])
+
+        if getattr(retrieval, "use_gap_based_cutoff", False) and ranked_parents:
+            dense_scores = {
+                row["parent_id"]: float(row["dense_ranking_score"])
+                for row in parent_evidence
+                if row.get("dense_ranking_score") is not None
+            }
+            best_score = max(dense_scores.values())
+            cutoff = best_score * float(
+                getattr(retrieval, "gap_based_cutoff_ratio", 0.75)
+            )
+            ranked_parents = [
+                parent_id
+                for parent_id in ranked_parents
+                if dense_scores.get(parent_id, 0.0) >= cutoff
+            ]
+
+        materialized, unavailable, _ = self._materialize_parent_window(
+            ranked_parent_ids=ranked_parents,
+            rrf_scores=rrf_scores,
+            parent_to_chunks=parent_to_chunks,
+            lexical_parent_ids=set(),
+            vector_results=vector_results,
+        )
+        if unavailable:
+            arms["dense"] = {
+                **arms["dense"],
+                "status": "error",
+                "error": {
+                    "type": "ParentMaterializationError",
+                    "message": "Dense candidates could not be materialized",
+                },
+            }
+
+        window_was_truncated = len(materialized) > capacity
+        result_window = materialized[:capacity]
+        approximate = bool(
+            arms["dense"].get("saturated")
+            or unavailable
+            or window_was_truncated
+            or arms["dense"].get("status") == "error"
+        )
+
+        parent_page = result_window[offset : offset + n_results]
+        served_parent_ids = [parent["parent_id"] for parent in parent_page]
+        documents, scores, metadatas, ids = self._flatten_parent_page(parent_page)
+        retrieval_evidence = {
+            "mode": "dense",
+            "arms": arms,
+            "parents": self._window_evidence(parent_evidence, result_window),
+            "served_parent_ids": served_parent_ids,
+        }
+        result = hybrid_search_results(
+            offset=offset,
+            limit=n_results,
+            total_parents=len(result_window),
+            bm25_num_found=0,
+            documents=documents,
+            similarity_scores=scores,
+            metadatas=metadatas,
+            ids=ids,
+            retrieval_evidence=retrieval_evidence,
+        )
+        result["total_results_is_approximate"] = approximate
+        return result

@@ -65,20 +65,20 @@ def configure_logging(
     for handler in list(root.handlers):
         root.removeHandler(handler)
 
-    if debug:
-        console_handler = logging.StreamHandler(stream=sys.stdout)
-        console_handler.setFormatter(formatter)
-        root.addHandler(console_handler)
-    else:
-        log_path = Path(log_file)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = _SizeAndTimedRotatingFileHandler(
-            str(log_path),
-            max_bytes=log_max_bytes,
-            backup_count=log_backup_count,
-        )
-        file_handler.setFormatter(formatter)
-        root.addHandler(file_handler)
+    # if debug:
+    #     console_handler = logging.StreamHandler(stream=sys.stdout)
+    #     console_handler.setFormatter(formatter)
+    #     root.addHandler(console_handler)
+    # else:
+    log_path = Path(log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = _SizeAndTimedRotatingFileHandler(
+        str(log_path),
+        max_bytes=log_max_bytes,
+        backup_count=log_backup_count,
+    )
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
 
     root.setLevel(numeric_level)
 

@@ -17,7 +17,6 @@ from services.rag.responses import (
     query_success_response,
 )
 from services.rag.retrieval import Retriever
-from services.rag.scoring import apply_gap_based_cutoff
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +54,12 @@ class QueryPipeline(RagComponent):
             return deepcopy(cached)
 
         metadata_filters = None
-        semantic_query = user_query
+        retrieval_query = user_query
         use_semantic_ranking = True
         raw_analysis: Dict[str, Any] = {
             "has_filters": False,
             "filters": {},
-            "semantic_query": user_query,
+            "retrieval_query": user_query,
             "use_semantic_ranking": True,
             "confidence": None,
             "source": "metadata_filtering_disabled",
@@ -77,20 +76,21 @@ class QueryPipeline(RagComponent):
                 logger.info("Query analysis detected filters: %s", metadata_filters)
                 logger.info("Use semantic ranking: %s", use_semantic_ranking)
 
-            if query_analysis.get("confidence", 0) >= 0.6:
-                analyzed_semantic = query_analysis.get("semantic_query", "")
-                if isinstance(analyzed_semantic, str):
-                    if analyzed_semantic.strip():
-                        semantic_query = analyzed_semantic.strip()
-                    elif metadata_filters and not use_semantic_ranking:
-                        semantic_query = ""
+            analyzed_retrieval = query_analysis.get("retrieval_query")
+            if isinstance(analyzed_retrieval, str):
+                if analyzed_retrieval.strip():
+                    retrieval_query = analyzed_retrieval.strip()
+                elif metadata_filters and not use_semantic_ranking:
+                    retrieval_query = ""
+            if metadata_filters and not use_semantic_ranking:
+                retrieval_query = ""
 
-            logger.info("Semantic query: %s", semantic_query)
+            logger.info("Retrieval query: %s", retrieval_query)
 
         result = {
             "raw": raw_analysis,
             "metadata_filters": metadata_filters,
-            "semantic_query": semantic_query,
+            "retrieval_query": retrieval_query,
             "use_semantic_ranking": use_semantic_ranking,
         }
         if len(analysis_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
@@ -99,14 +99,14 @@ class QueryPipeline(RagComponent):
         return result
 
     def _resolve_query_embedding(
-        self, semantic_query: str
+        self, retrieval_query: str
     ) -> Optional[List[float]]:
         embedding_tag = (
             self.embedding_service.cache_tag()
             if hasattr(self.embedding_service, "cache_tag")
             else None
         )
-        memo_key = (str(embedding_tag or ""), semantic_query)
+        memo_key = (str(embedding_tag or ""), retrieval_query)
         embedding_memo = getattr(self, "_embedding_memo", None)
         if embedding_memo is None:
             embedding_memo = {}
@@ -117,22 +117,22 @@ class QueryPipeline(RagComponent):
             return list(memoized)
 
         query_embedding = self.cache_service.get_embedding(
-            semantic_query, model_tag=embedding_tag
+            retrieval_query, model_tag=embedding_tag
         )
         if query_embedding:
-            logger.debug("Embedding cache hit for: %s.", semantic_query[:50])
+            logger.debug("Embedding cache hit for: %s.", retrieval_query[:50])
             if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
                 embedding_memo.pop(next(iter(embedding_memo)))
             embedding_memo[memo_key] = tuple(query_embedding)
             return query_embedding
 
-        query_embedding = self.embedding_service.create_embedding(semantic_query)
+        query_embedding = self.embedding_service.create_embedding(retrieval_query)
         if query_embedding:
             if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
                 embedding_memo.pop(next(iter(embedding_memo)))
             embedding_memo[memo_key] = tuple(query_embedding)
             self.cache_service.set_embedding(
-                semantic_query, query_embedding, model_tag=embedding_tag
+                retrieval_query, query_embedding, model_tag=embedding_tag
             )
         return query_embedding
 
@@ -165,7 +165,7 @@ class QueryPipeline(RagComponent):
     def _run_search(
         self,
         query_embedding: List[float],
-        semantic_query: str,
+        retrieval_query: str,
         page_size: int,
         offset: int,
         effective_score_threshold: Optional[float],
@@ -184,14 +184,14 @@ class QueryPipeline(RagComponent):
         if self.enable_hybrid_search:
             search_results = self._retriever.hybrid_search(
                 query_embedding=query_embedding,
-                user_query=semantic_query,
+                user_query=retrieval_query,
                 n_results=page_size,
                 offset=offset,
                 score_threshold=effective_score_threshold,
                 metadata_filters=metadata_filters,
             )
         else:
-            search_results = self.vector_db_service.query(
+            search_results = self._retriever.vector_search(
                 query_embedding=query_embedding,
                 n_results=page_size,
                 offset=offset,
@@ -199,15 +199,7 @@ class QueryPipeline(RagComponent):
                 metadata_filters=metadata_filters,
             )
 
-        return self._apply_gap_cutoff(search_results), False
-
-    def _apply_gap_cutoff(self, search_results: Dict[str, Any]) -> Dict[str, Any]:
-        retrieval = self._config.retrieval
-        if retrieval.use_gap_based_cutoff and search_results.get("documents"):
-            return apply_gap_based_cutoff(
-                search_results, ratio=retrieval.gap_based_cutoff_ratio
-            )
-        return search_results
+        return search_results, False
 
     def _context_from_filter_only(
         self,
@@ -256,12 +248,16 @@ class QueryPipeline(RagComponent):
                 }
             )
 
-        total_matching_docs = (
-            self.vector_db_service.count_with_filter(metadata_filters)
-            or len(context_docs)
+        total_matching_docs = int(
+            search_results.get("total_parents", len(context_docs))
         )
         has_more_chunks = (offset + page_size) < total_matching_docs
-        return context_docs, total_matching_docs, has_more_chunks, False
+        return (
+            context_docs,
+            total_matching_docs,
+            has_more_chunks,
+            bool(search_results.get("total_results_is_approximate", False)),
+        )
 
     def _assemble_context(
         self,
@@ -279,7 +275,8 @@ class QueryPipeline(RagComponent):
             )
 
         if (
-            retrieval.retrieve_full_document_window
+            "total_parents" in search_results
+            or retrieval.retrieve_full_document_window
             or retrieval.neighbor_chunks_before
             or retrieval.neighbor_chunks_after
         ):
@@ -288,16 +285,11 @@ class QueryPipeline(RagComponent):
 
             if "total_parents" in search_results:
                 total_matching_docs = int(search_results["total_parents"])
-                candidate_pool_size = max(
-                    retrieval.hybrid_vector_results,
-                    (offset + page_size) * 3,
+                total_is_approximate = bool(
+                    search_results.get("total_results_is_approximate", False)
                 )
-                total_is_approximate = total_matching_docs >= candidate_pool_size
             else:
-                total_matching_docs = (
-                    self.vector_db_service.count_with_filter(metadata_filters)
-                    or len(context_docs)
-                )
+                total_matching_docs = len(context_docs)
                 total_is_approximate = False
 
             has_more_chunks = (offset + page_size) < total_matching_docs
@@ -386,6 +378,9 @@ class QueryPipeline(RagComponent):
         page: int,
         page_size: int,
         gate_result: Dict[str, Any],
+        *,
+        total_matching_docs: int = 0,
+        total_is_approximate: bool = False,
     ) -> ChatResponse:
         error_arms = ", ".join(gate_result.get("error_arms") or []) or "retrieval"
         return build_chat_response(
@@ -399,6 +394,8 @@ class QueryPipeline(RagComponent):
             ),
             no_answer=False,
             error=f"Retrieval service error ({error_arms})",
+            total_results=total_matching_docs,
+            total_results_is_approximate=total_is_approximate,
         )
 
     def _retrieve_and_evaluate_gate(
@@ -411,9 +408,9 @@ class QueryPipeline(RagComponent):
         resolved_page_size, offset = self._resolve_page_params(page, page_size)
         analysis = self._analyze_query(user_query)
         metadata_filters = analysis["metadata_filters"]
-        semantic_query = str(analysis["semantic_query"] or "")
+        retrieval_query = str(analysis["retrieval_query"] or "")
         use_semantic_ranking = bool(analysis["use_semantic_ranking"])
-        search_query = semantic_query.strip() or user_query
+        search_query = retrieval_query.strip() or user_query
         filter_only_search = bool(metadata_filters and not use_semantic_ranking)
         requires_embedding = not filter_only_search
         query_embedding = None
@@ -439,7 +436,7 @@ class QueryPipeline(RagComponent):
         )
         search_results, filter_only_search = self._run_search(
             query_embedding=query_embedding or [],
-            semantic_query=search_query,
+            retrieval_query=search_query,
             page_size=resolved_page_size,
             offset=offset,
             effective_score_threshold=effective_score_threshold,
@@ -451,7 +448,7 @@ class QueryPipeline(RagComponent):
         total_matching_docs = 0
         has_more_chunks = False
         total_is_approximate = False
-        if search_results.get("documents"):
+        if search_results or filter_only_search:
             (
                 context_docs,
                 total_matching_docs,
@@ -468,7 +465,7 @@ class QueryPipeline(RagComponent):
         gate_result = self._evaluate_gate(
             context_docs=context_docs,
             search_results=search_results,
-            query_text=search_query or user_query,
+            query_text=search_query,
             metadata_filters=metadata_filters,
             filter_only_search=filter_only_search,
         )
@@ -515,7 +512,8 @@ class QueryPipeline(RagComponent):
             "You rewrite the latest user message in a multi-turn chat as a "
             "standalone search query. Use the conversation history only to "
             "resolve anaphora (pronouns, 'that paper', 'they') and implicit "
-            "topic. Keep named entities, dates, and filter terms intact.\n"
+            "topic. Keep named entities, dates, and filter terms intact, and "
+            "write the result in the language of the latest user message.\n"
             "Output only the rewritten query - no commentary, no punctuation "
             "padding.\nIf the latest message is already self-contained, return "
             "it unchanged."
@@ -540,6 +538,7 @@ class QueryPipeline(RagComponent):
                 model=self._config.llm.openai_query_analysis_model,
                 messages=chat_messages,
                 temperature=0.0,
+                max_tokens=128,
             )
             rewritten = (response.choices[0].message.content or "").strip()
         except Exception as exc:
@@ -585,13 +584,29 @@ class QueryPipeline(RagComponent):
         if not search_results.get("documents"):
             if gate_result["decision"] == "retrieval_error":
                 return self._retrieval_error_response(
-                    user_query, page, page_size, gate_result
+                    user_query,
+                    page,
+                    page_size,
+                    gate_result,
+                    total_matching_docs=prepared["total_matching_docs"],
+                    total_is_approximate=prepared["total_is_approximate"],
                 )
-            return query_no_results_response(user_query, page, page_size)
+            return query_no_results_response(
+                user_query,
+                page,
+                page_size,
+                total_matching_docs=prepared["total_matching_docs"],
+                total_is_approximate=prepared["total_is_approximate"],
+            )
 
         if gate_result["decision"] == "retrieval_error":
             return self._retrieval_error_response(
-                user_query, page, page_size, gate_result
+                user_query,
+                page,
+                page_size,
+                gate_result,
+                total_matching_docs=prepared["total_matching_docs"],
+                total_is_approximate=prepared["total_is_approximate"],
             )
 
         total_matching_docs = prepared["total_matching_docs"]

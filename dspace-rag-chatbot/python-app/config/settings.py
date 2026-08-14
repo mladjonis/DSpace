@@ -86,6 +86,11 @@ class RetrievalConfig(BaseSettings):
     enable_hybrid_search: bool = Field(default=True, alias="ENABLE_HYBRID_SEARCH")
     hybrid_vector_results: int = Field(default=30, alias="HYBRID_VECTOR_RESULTS")
     hybrid_bm25_results: int = Field(default=30, alias="HYBRID_BM25_RESULTS")
+    hybrid_result_window_pages: int = Field(
+        default=3,
+        alias="HYBRID_RESULT_WINDOW_PAGES",
+        ge=1,
+    )
     rrf_k: int = Field(default=20, alias="RRF_K")
 
     #TODO: check values and following settings (no_answer_threshold, hybrid_bm25_min_score_ratio, hybrid_parent_gap_cutoff_ratio), there are still some cases that are not quite correct.

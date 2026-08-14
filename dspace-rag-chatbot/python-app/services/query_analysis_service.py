@@ -1,11 +1,16 @@
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
+
 from config import AppConfig, FieldsConfig
 from services.cache_service import CacheService
 from services.openai_service import OpenAIService
 
+
 logger = logging.getLogger(__name__)
+
+_MIN_ANALYSIS_CONFIDENCE = 0.6
 
 
 class QueryAnalysisService:
@@ -21,29 +26,66 @@ class QueryAnalysisService:
         self.openai_service = openai_service
         self.cache_service = cache_service
 
-        self.available_metadata_fields = list(fields.metadata_fields)
+        self.query_analysis_filter_fields = list(
+            fields.query_analysis_filter_fields
+        )
         self.field_semantic_mapping = dict(fields.semantic_mapping)
         self.field_descriptions = dict(fields.field_descriptions)
-
         self.metadata_schema = self._build_metadata_schema()
 
     def _build_metadata_schema(self) -> str:
-        lines = ["Available metadata fields for filtering:"]
-        for field in self.available_metadata_fields:
+        lines = ["Metadata fields that may be used as filters:"]
+        for field in self.query_analysis_filter_fields:
             label = self.field_semantic_mapping.get(field, field)
-            desc = self.field_descriptions.get(field, "")
-            suffix = f": {desc}" if desc else ""
+            description = self.field_descriptions.get(field, "")
+            suffix = f": {description}" if description else ""
             lines.append(f"- {field} ({label}){suffix}")
         return "\n".join(lines)
-    
+
+    @staticmethod
+    def _fallback_result(
+        original_query: str,
+        *,
+        confidence: float = 0.0,
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        retrieval_query = original_query
+        fallback: Dict[str, Any] = {
+            "has_filters": False,
+            "filters": {},
+            "retrieval_query": retrieval_query,
+            "use_semantic_ranking": bool(retrieval_query),
+            "confidence": confidence,
+        }
+        if error is not None:
+            fallback["error"] = error
+        return fallback
+
     def analyze_query(self, user_query: str) -> Dict[str, Any]:
+        original_query = user_query if isinstance(user_query, str) else ""
+        if not original_query.strip():
+            return {
+                "has_filters": False,
+                "filters": {},
+                "retrieval_query": "",
+                "use_semantic_ranking": False,
+                "confidence": 1.0,
+                "edge_case": "empty_query",
+            }
+
         model_tag = f"qa-{self._config.llm.openai_query_analysis_model}"
         if self.cache_service:
-            cached = self.cache_service.get_query_analysis(user_query, model_tag=model_tag)
+            cached = self.cache_service.get_query_analysis(
+                original_query,
+                model_tag=model_tag,
+            )
             if cached is not None:
-                logger.debug("Query analysis cache hit for: %s...", user_query[:50])
+                logger.debug(
+                    "Query analysis cache hit for: %s...",
+                    original_query[:50],
+                )
                 return cached
-        
+
         system_prompt = f"""You are a query analysis assistant for a document repository search system.
 Your task is to analyze user queries and extract metadata filters.
 
@@ -171,114 +213,129 @@ OUTPUT FORMAT (JSON only):
     "confidence": 0.0 to 1.0
 }}"""
 
-        user_prompt = f"Analyze this query: {user_query}"
-        
-        if not user_query or not user_query.strip():
-            return {
-                'has_filters': False,
-                'filters': {},
-                'semantic_query': '',
-                'confidence': 1.0,
-                'edge_case': 'empty_query'
-            }
-        
         try:
             response = self.openai_service.client.chat.completions.create(
                 model=self._config.llm.openai_query_analysis_model,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
+                    {
+                        "role": "user",
+                        "content": f"Analyze this query: {original_query}",
+                    },
                 ],
                 temperature=0.1,  # TODO: check if temperature needs to be higher (test it)
+                max_tokens=256,
                 response_format={"type": "json_object"},
             )
-            
             result = json.loads(response.choices[0].message.content)
-            
-            validated = self._validate_and_normalize_result(result, user_query)
+            validated = self._validate_and_normalize_result(
+                result,
+                original_query,
+            )
 
             if self.cache_service:
                 self.cache_service.set_query_analysis(
-                    user_query, validated, model_tag=model_tag
+                    original_query,
+                    validated,
+                    model_tag=model_tag,
                 )
-
             return validated
-            
-        except Exception as e:
-            logger.error("Error analyzing query: %s", e, exc_info=True)
-            
-            return {
-                'has_filters': False,
-                'filters': {},
-                'semantic_query': user_query,
-                'confidence': 0.0,
-                'error': str(e)
+        except Exception as exc:
+            logger.error("Error analyzing query: %s", exc, exc_info=True)
+            return self._fallback_result(original_query, error=str(exc))
+
+    @staticmethod
+    def _clean_filter_value(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            cleaned_range = {
+                bound: str(value[bound]).strip()
+                for bound in ("from", "to")
+                if value.get(bound) not in (None, "")
+                and str(value[bound]).strip()
             }
-    
-    def _validate_and_normalize_result(self, result: Dict[str, Any], original_query: str) -> Dict[str, Any]:
-        if 'has_filters' not in result:
-            result['has_filters'] = False
-        
-        if 'filters' not in result:
-            result['filters'] = {}
-        
-        if 'semantic_query' not in result:
-            result['semantic_query'] = original_query
-        
-        if 'confidence' not in result:
-            result['confidence'] = 0.5
-        
-        if 'use_semantic_ranking' not in result:
-            semantic_lower = result.get('semantic_query', '').lower().strip()
-            has_filters = bool(result.get("filters"))
-            result['use_semantic_ranking'] = has_filters or (len(semantic_lower) > 3 and not semantic_lower.isspace())
-        
+            return cleaned_range or None
+
+        if isinstance(value, list):
+            cleaned_values = [
+                str(item).strip()
+                for item in value
+                if item not in (None, "") and str(item).strip()
+            ]
+            return cleaned_values or None
+
+        if value in (None, ""):
+            return None
+        cleaned_value = str(value).strip()
+        return cleaned_value or None
+
+    def _validate_and_normalize_result(
+        self,
+        result: Dict[str, Any],
+        original_query: str,
+    ) -> Dict[str, Any]:
+        if not isinstance(result, Mapping):
+            return self._fallback_result(original_query)
+
         try:
-            result['confidence'] = max(0.0, min(1.0, float(result['confidence'])))
-        except (ValueError, TypeError):
-            result['confidence'] = 0.5
-        
-        if not result['semantic_query'] or result['semantic_query'].strip() == '':
-            result['semantic_query'] = original_query
-        
-        #TODO: check this: low confidence should disable filters (fallback rule)
-        if result['confidence'] < 0.6:
-            logger.warning(
-                "Low query-analysis confidence (%s); disabling filters as fallback",
-                result['confidence'],
+            confidence = max(
+                0.0,
+                min(1.0, float(result.get("confidence", 0.5))),
             )
-            result['filters'] = {}
-            result['has_filters'] = False
-            result['semantic_query'] = original_query
-            return result
-        
-        valid_filters = {}
-        for field, value in result['filters'].items():
-            if field not in self.available_metadata_fields:
-                logger.warning("Ignoring filter for unknown field: %s", field)
-                continue
-            
-            if isinstance(value, dict) and ('from' in value or 'to' in value):
-                range_filter = {}
-                if 'from' in value and value['from']:
-                    range_filter['from'] = str(value['from']).strip()
-                if 'to' in value and value['to']:
-                    range_filter['to'] = str(value['to']).strip()
-                if range_filter:
-                    valid_filters[field] = range_filter
-            elif isinstance(value, list):
-                cleaned_values = [str(v).strip() for v in value if v and str(v).strip()]
-                if cleaned_values:
-                    valid_filters[field] = cleaned_values
-            elif value and str(value).strip():
-                valid_filters[field] = str(value).strip()
-        
-        result['filters'] = valid_filters
+        except (TypeError, ValueError):
+            confidence = 0.5
 
-        if not result['filters']:
-            result['has_filters'] = False
+        if confidence < _MIN_ANALYSIS_CONFIDENCE:
+            logger.warning(
+                "Low query-analysis confidence (%s); using original query",
+                confidence,
+            )
+            return self._fallback_result(
+                original_query,
+                confidence=confidence,
+            )
 
-        if not result.get('use_semantic_ranking') and result.get('has_filters'):
-            result['semantic_query'] = ''
+        allowed_fields = set(self.query_analysis_filter_fields)
+        raw_filters = result.get("filters", {})
+        valid_filters: Dict[str, Any] = {}
+        if isinstance(raw_filters, Mapping):
+            for field, value in raw_filters.items():
+                if field not in allowed_fields:
+                    logger.warning(
+                        "Ignoring query-analysis filter for unconfigured field: %s",
+                        field,
+                    )
+                    continue
+                cleaned_value = self._clean_filter_value(value)
+                if cleaned_value is not None:
+                    valid_filters[field] = cleaned_value
 
-        return result
+        raw_retrieval_query = result.get("retrieval_query")
+        retrieval_query = (
+            raw_retrieval_query.strip()
+            if isinstance(raw_retrieval_query, str)
+            else ""
+        )
+        use_semantic_ranking = result.get("use_semantic_ranking")
+        if not isinstance(use_semantic_ranking, bool):
+            use_semantic_ranking = bool(retrieval_query)
+
+        if not valid_filters and not retrieval_query:
+            return self._fallback_result(
+                original_query,
+                confidence=confidence,
+            )
+
+        if not valid_filters:
+            use_semantic_ranking = True
+        elif not use_semantic_ranking:
+            retrieval_query = ""
+        elif not retrieval_query:
+            use_semantic_ranking = False
+
+        return {
+            "has_filters": bool(valid_filters),
+            "filters": valid_filters,
+            "retrieval_query": retrieval_query,
+            "use_semantic_ranking": use_semantic_ranking,
+            "confidence": confidence,
+        }

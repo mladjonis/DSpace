@@ -13,6 +13,15 @@ metadata_fields:
   - dc.publisher
   - dc.language
 
+# query analysis may infer only these exact metadata filters
+# aubject and abstract text remain retrieval topics
+query_analysis_filter_fields:
+  - author
+  - dc.title
+  - dc.date.issued_dt
+  - dc.publisher
+  - dc.language
+
 #keep in sync with metadata_fields, for now its okay that they are different
 #also . and _ because of different parsing so its covering all
 exact_metadata_match_fields:

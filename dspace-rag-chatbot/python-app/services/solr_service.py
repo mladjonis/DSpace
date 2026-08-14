@@ -172,7 +172,9 @@ class SolrService:
                 search_params['defType'] = 'edismax'
                 search_params['qf'] = query_fields
                 search_params['q.op'] = 'OR'
+                search_params['sow'] = 'true'
                 search_params['mm'] = self._compute_edismax_mm(query)
+                search_params['sort'] = 'score desc,search.uniqueid asc'
 
             fq_clauses.extend(self._build_solr_fq(normalized_filters))
             search_params['fq'] = fq_clauses
@@ -226,16 +228,18 @@ class SolrService:
 
     @classmethod
     def _count_edismax_terms(cls, query: str) -> int:
-        return len([t for t in re.split(r"[\s\-]+", query.strip()) if len(t) >= 2])
+        return len(
+            [term for term in re.split(r"[\s\-]+", query.strip()) if len(term) >= 2]
+        )
 
     @classmethod
     def _compute_edismax_mm(cls, query: str) -> str:
-        n = cls._count_edismax_terms(query)
-        if n <= 1:
+        term_count = cls._count_edismax_terms(query)
+        if term_count <= 1:
             return "1"
-        if n == 2:
+        if term_count == 2:
             return "2"
-        return str(n - 1)
+        return str(term_count - 1)
 
     @classmethod
     def _format_date_bound(cls, value: str, *, upper: bool) -> str:

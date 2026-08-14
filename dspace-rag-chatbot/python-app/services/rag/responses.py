@@ -66,13 +66,16 @@ def build_chat_response(
     success: bool = True,
     documents: Optional[List[Dict[str, Any]]] = None,
     no_answer: bool = False,
-    num_docs_found: int = 0,
+    num_docs_found: Optional[int] = None,
     citations: Optional[List[Dict[str, Any]]] = None,
     error: Optional[str] = None,
     total_results: int = 0,
     has_more: bool = False,
     total_results_is_approximate: bool = False,
 ) -> ChatResponse:
+    total_results = max(0, int(total_results))
+    num_docs_found = total_results
+    has_more = page * page_size < total_results
     return ChatResponse(
         success=success,
         response=response,
@@ -127,18 +130,30 @@ def query_embedding_error_response(
 
 
 def query_no_results_response(
-    user_query: str, page: int, page_size: int
+    user_query: str,
+    page: int,
+    page_size: int,
+    *,
+    total_matching_docs: int = 0,
+    total_is_approximate: bool = False,
 ) -> ChatResponse:
+    response = (
+        f"There are no more results on page {page}."
+        if page > 1 and total_matching_docs > 0
+        else (
+            "I couldn't find any documents relevant to your query in the "
+            "repository. Please try rephrasing your question or using "
+            "different keywords."
+        )
+    )
     return build_chat_response(
         user_query=user_query,
         page=page,
         page_size=page_size,
-        response=(
-            "I couldn't find any documents relevant to your query in the "
-            "repository. Please try rephrasing your question or using "
-            "different keywords."
-        ),
+        response=response,
         no_answer=True,
+        total_results=total_matching_docs,
+        total_results_is_approximate=total_is_approximate,
     )
 
 
@@ -190,6 +205,7 @@ def query_generation_error_response(
         success=False,
         response="Error generating response",
         documents=context_docs,
+        num_docs_found=total_matching_docs,
         error="Response generation failed",
         total_results=total_matching_docs,
         has_more=has_more_chunks,

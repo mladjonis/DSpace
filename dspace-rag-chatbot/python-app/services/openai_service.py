@@ -306,6 +306,7 @@ class OpenAIService:
                 messages=messages,
                 temperature=self.temperature,
                 response_format={"type": "json_object"},
+                max_tokens=512,
             )
             raw = response.choices[0].message.content or ""
         except OpenAIError as e:

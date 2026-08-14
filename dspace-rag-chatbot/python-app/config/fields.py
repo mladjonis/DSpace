@@ -9,6 +9,7 @@ import yaml
 _REQUIRED_KEYS = (
     "extraction_fields",
     "metadata_fields",
+    "query_analysis_filter_fields",
     "exact_metadata_match_fields",
     "semantic_mapping",
     "field_descriptions",
@@ -26,6 +27,7 @@ class FieldsConfigError(Exception):
 class FieldsConfig:
     extraction_fields: List[str] = field(default_factory=list)
     metadata_fields: List[str] = field(default_factory=list)
+    query_analysis_filter_fields: List[str] = field(default_factory=list)
     exact_metadata_match_fields: List[str] = field(default_factory=list)
     semantic_mapping: Dict[str, str] = field(default_factory=dict)
     field_descriptions: Dict[str, str] = field(default_factory=dict)
@@ -86,9 +88,27 @@ def _parse_fields_data(data: Any, path: Path) -> FieldsConfig:
         raise FieldsConfigError(
             f"{path}: missing required keys: {', '.join(missing)}"
         )
+    metadata_fields = _require_str_list(data, "metadata_fields", path)
+    query_analysis_filter_fields = _require_str_list(
+        data,
+        "query_analysis_filter_fields",
+        path,
+    )
+    unknown_filter_fields = [
+        name
+        for name in query_analysis_filter_fields
+        if name not in metadata_fields
+    ]
+    if unknown_filter_fields:
+        raise FieldsConfigError(
+            f"{path}: 'query_analysis_filter_fields' contains fields not "
+            f"present in 'metadata_fields': {', '.join(unknown_filter_fields)}"
+        )
+
     return FieldsConfig(
         extraction_fields=_require_str_list(data, "extraction_fields", path),
-        metadata_fields=_require_str_list(data, "metadata_fields", path),
+        metadata_fields=metadata_fields,
+        query_analysis_filter_fields=query_analysis_filter_fields,
         exact_metadata_match_fields=_require_str_list(
             data, "exact_metadata_match_fields", path
         ),
