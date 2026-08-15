@@ -13,14 +13,10 @@ metadata_fields:
   - dc.publisher
   - dc.language
 
-# query analysis may infer only these exact metadata filters
-# aubject and abstract text remain retrieval topics
 query_analysis_filter_fields:
   - author
-  - dc.title
   - dc.date.issued_dt
   - dc.publisher
-  - dc.language
 
 #keep in sync with metadata_fields, for now its okay that they are different
 #also . and _ because of different parsing so its covering all
@@ -58,10 +54,10 @@ field_descriptions:
   dc.subject: Keywords or subject terms
   author: Authors or creators
   dc.contributor: Contributors
-  dc.date.issued_dt: Publication date (RFC3339 / ISO 8601)
+  dc.date.issued_dt: Date the document was issued or published, not a study or historical date
   dc.type: Document type (e.g. article, thesis)
-  dc.publisher: Publisher
-  dc.language: Language
+  dc.publisher: Entity that published the document, not an affiliation or location
+  dc.language: Language the document is written in, not a nationality, location, or population
 
 filterable_list_fields:
   - author

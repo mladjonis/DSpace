@@ -75,7 +75,6 @@ def build_chat_response(
 ) -> ChatResponse:
     total_results = max(0, int(total_results))
     num_docs_found = total_results
-    has_more = page * page_size < total_results
     return ChatResponse(
         success=success,
         response=response,
@@ -167,6 +166,7 @@ def query_low_confidence_response(
     has_more_chunks: bool,
     total_is_approximate: bool,
 ) -> ChatResponse:
+    terminal_page = page > 1
     logger.info(
         "Low-confidence retrieval for query %r; skipping LLM call",
         user_query[:80],
@@ -176,14 +176,18 @@ def query_low_confidence_response(
         page=page,
         page_size=page_size,
         response=(
-            "I couldn't find documents in this repository that clearly "
-            "answer your query. Try rephrasing or different keywords."
+            "No more sufficiently relevant results."
+            if terminal_page
+            else (
+                "I couldn't find documents in this repository that clearly "
+                "answer your query. Try rephrasing or different keywords."
+            )
         ),
-        documents=context_docs,
+        documents=[] if terminal_page else context_docs,
         no_answer=True,
         num_docs_found=total_matching_docs,
         total_results=total_matching_docs,
-        has_more=has_more_chunks,
+        has_more=False if terminal_page else has_more_chunks,
         total_results_is_approximate=total_is_approximate,
     )
 

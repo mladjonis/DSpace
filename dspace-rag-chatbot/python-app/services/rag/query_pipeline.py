@@ -53,45 +53,27 @@ class QueryPipeline(RagComponent):
         if cached is not None:
             return deepcopy(cached)
 
-        metadata_filters = None
+        metadata_filters: Optional[Dict[str, Any]] = None
         retrieval_query = user_query
-        use_semantic_ranking = True
-        raw_analysis: Dict[str, Any] = {
-            "has_filters": False,
-            "filters": {},
-            "retrieval_query": user_query,
-            "use_semantic_ranking": True,
-            "confidence": None,
-            "source": "metadata_filtering_disabled",
-        }
 
         if self.enable_metadata_filtering and self.query_analysis_service:
             query_analysis = self.query_analysis_service.analyze_query(user_query)
-            raw_analysis = dict(query_analysis)
-
-            if query_analysis.get("has_filters", False):
-                metadata_filters = query_analysis.get("filters", {})
-                use_semantic_ranking = query_analysis.get("use_semantic_ranking", True)
-
+            analyzed_filters = query_analysis.get("filters")
+            if isinstance(analyzed_filters, dict) and analyzed_filters:
+                metadata_filters = analyzed_filters
                 logger.info("Query analysis detected filters: %s", metadata_filters)
-                logger.info("Use semantic ranking: %s", use_semantic_ranking)
 
             analyzed_retrieval = query_analysis.get("retrieval_query")
             if isinstance(analyzed_retrieval, str):
-                if analyzed_retrieval.strip():
-                    retrieval_query = analyzed_retrieval.strip()
-                elif metadata_filters and not use_semantic_ranking:
-                    retrieval_query = ""
-            if metadata_filters and not use_semantic_ranking:
-                retrieval_query = ""
+                retrieval_query = analyzed_retrieval.strip()
+            if not metadata_filters and not retrieval_query:
+                retrieval_query = user_query
 
             logger.info("Retrieval query: %s", retrieval_query)
 
         result = {
-            "raw": raw_analysis,
             "metadata_filters": metadata_filters,
             "retrieval_query": retrieval_query,
-            "use_semantic_ranking": use_semantic_ranking,
         }
         if len(analysis_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
             analysis_memo.pop(next(iter(analysis_memo)))
@@ -170,16 +152,15 @@ class QueryPipeline(RagComponent):
         offset: int,
         effective_score_threshold: Optional[float],
         metadata_filters: Optional[Dict[str, Any]],
-        use_semantic_ranking: bool,
-    ) -> Tuple[Dict[str, Any], bool]:
-        if metadata_filters and not use_semantic_ranking:
+        filter_only_search: bool,
+    ) -> Dict[str, Any]:
+        if filter_only_search:
             logger.info("Using filter-only search (no semantic ranking)")
-            search_results = self.vector_db_service.query_by_filter(
+            return self.vector_db_service.query_by_filter(
                 n_results=page_size,
                 offset=offset,
                 metadata_filters=metadata_filters,
             )
-            return search_results, True
 
         if self.enable_hybrid_search:
             search_results = self._retriever.hybrid_search(
@@ -199,7 +180,7 @@ class QueryPipeline(RagComponent):
                 metadata_filters=metadata_filters,
             )
 
-        return search_results, False
+        return search_results
 
     def _context_from_filter_only(
         self,
@@ -409,9 +390,8 @@ class QueryPipeline(RagComponent):
         analysis = self._analyze_query(user_query)
         metadata_filters = analysis["metadata_filters"]
         retrieval_query = str(analysis["retrieval_query"] or "")
-        use_semantic_ranking = bool(analysis["use_semantic_ranking"])
         search_query = retrieval_query.strip() or user_query
-        filter_only_search = bool(metadata_filters and not use_semantic_ranking)
+        filter_only_search = bool(metadata_filters and not retrieval_query.strip())
         requires_embedding = not filter_only_search
         query_embedding = None
         if requires_embedding:
@@ -434,14 +414,14 @@ class QueryPipeline(RagComponent):
         effective_score_threshold = self._effective_threshold(
             metadata_filters, min_similarity
         )
-        search_results, filter_only_search = self._run_search(
+        search_results = self._run_search(
             query_embedding=query_embedding or [],
             retrieval_query=search_query,
             page_size=resolved_page_size,
             offset=offset,
             effective_score_threshold=effective_score_threshold,
             metadata_filters=metadata_filters,
-            use_semantic_ranking=use_semantic_ranking,
+            filter_only_search=filter_only_search,
         )
 
         context_docs: List[Dict[str, Any]] = []
