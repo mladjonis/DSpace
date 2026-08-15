@@ -5,6 +5,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from api.schemas import ChatResponse
+from config.search_modes import SEARCH_MODE_SEMANTIC, SEARCH_MODE_TITLE_LOOKUP
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
 from services.rag.gating import GateThresholds, evaluate_search_gate
@@ -15,6 +16,7 @@ from services.rag.responses import (
     query_low_confidence_response,
     query_no_results_response,
     query_success_response,
+    query_title_no_results_response,
 )
 from services.rag.retrieval import Retriever
 
@@ -55,6 +57,7 @@ class QueryPipeline(RagComponent):
 
         metadata_filters: Optional[Dict[str, Any]] = None
         retrieval_query = user_query
+        search_mode = SEARCH_MODE_SEMANTIC
 
         if self.enable_metadata_filtering and self.query_analysis_service:
             query_analysis = self.query_analysis_service.analyze_query(user_query)
@@ -66,14 +69,22 @@ class QueryPipeline(RagComponent):
             analyzed_retrieval = query_analysis.get("retrieval_query")
             if isinstance(analyzed_retrieval, str):
                 retrieval_query = analyzed_retrieval.strip()
+            if query_analysis.get("search_mode") == SEARCH_MODE_TITLE_LOOKUP:
+                search_mode = SEARCH_MODE_TITLE_LOOKUP
             if not metadata_filters and not retrieval_query:
                 retrieval_query = user_query
+                search_mode = SEARCH_MODE_SEMANTIC
 
-            logger.info("Retrieval query: %s", retrieval_query)
+            logger.info(
+                "Retrieval query: %s (mode=%s)",
+                retrieval_query,
+                search_mode,
+            )
 
         result = {
             "metadata_filters": metadata_filters,
             "retrieval_query": retrieval_query,
+            "search_mode": search_mode,
         }
         if len(analysis_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
             analysis_memo.pop(next(iter(analysis_memo)))
@@ -153,6 +164,7 @@ class QueryPipeline(RagComponent):
         effective_score_threshold: Optional[float],
         metadata_filters: Optional[Dict[str, Any]],
         filter_only_search: bool,
+        search_mode: str = SEARCH_MODE_SEMANTIC,
     ) -> Dict[str, Any]:
         if filter_only_search:
             logger.info("Using filter-only search (no semantic ranking)")
@@ -170,6 +182,7 @@ class QueryPipeline(RagComponent):
                 offset=offset,
                 score_threshold=effective_score_threshold,
                 metadata_filters=metadata_filters,
+                title_lookup=search_mode == SEARCH_MODE_TITLE_LOOKUP,
             )
         else:
             search_results = self._retriever.vector_search(
@@ -390,6 +403,23 @@ class QueryPipeline(RagComponent):
         analysis = self._analyze_query(user_query)
         metadata_filters = analysis["metadata_filters"]
         retrieval_query = str(analysis["retrieval_query"] or "")
+        requested_search_mode = str(
+            analysis.get("search_mode") or SEARCH_MODE_SEMANTIC
+        )
+        search_mode = (
+            SEARCH_MODE_TITLE_LOOKUP
+            if requested_search_mode == SEARCH_MODE_TITLE_LOOKUP
+            and self.enable_hybrid_search
+            else SEARCH_MODE_SEMANTIC
+        )
+        if (
+            requested_search_mode == SEARCH_MODE_TITLE_LOOKUP
+            and search_mode == SEARCH_MODE_SEMANTIC
+        ):
+            logger.info(
+                "Title lookup requested while hybrid search is disabled; "
+                "preserving vector-only semantic behavior"
+            )
         search_query = retrieval_query.strip() or user_query
         filter_only_search = bool(metadata_filters and not retrieval_query.strip())
         requires_embedding = not filter_only_search
@@ -408,6 +438,7 @@ class QueryPipeline(RagComponent):
                     "total_matching_docs": 0,
                     "has_more_chunks": False,
                     "total_is_approximate": False,
+                    "search_mode": search_mode,
                 }
 
         min_similarity = self._config.get_min_similarity_score()
@@ -422,6 +453,7 @@ class QueryPipeline(RagComponent):
             effective_score_threshold=effective_score_threshold,
             metadata_filters=metadata_filters,
             filter_only_search=filter_only_search,
+            search_mode=search_mode,
         )
 
         context_docs: List[Dict[str, Any]] = []
@@ -460,6 +492,7 @@ class QueryPipeline(RagComponent):
             "total_matching_docs": total_matching_docs,
             "has_more_chunks": has_more_chunks,
             "total_is_approximate": total_is_approximate,
+            "search_mode": search_mode,
         }
 
     def _rewrite_standalone_query(
@@ -570,6 +603,15 @@ class QueryPipeline(RagComponent):
                     gate_result,
                     total_matching_docs=prepared["total_matching_docs"],
                     total_is_approximate=prepared["total_is_approximate"],
+                )
+            if (
+                prepared.get("search_mode") == SEARCH_MODE_TITLE_LOOKUP
+                and page == 1
+            ):
+                return query_title_no_results_response(
+                    user_query,
+                    page,
+                    page_size,
                 )
             return query_no_results_response(
                 user_query,

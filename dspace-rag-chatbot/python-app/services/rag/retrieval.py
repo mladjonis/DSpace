@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from config.search_modes import SEARCH_MODE_TITLE_LOOKUP
 from services.container import ServiceContainer
 from services.rag.base import RagComponent
 from services.rag.gating import arm_status_from_result, not_run_arm
@@ -15,6 +16,7 @@ from services.rag.scoring import (
 logger = logging.getLogger(__name__)
 
 _STABLE_PAGINATION_WINDOW_PAGES = 3
+_TITLE_QUERY_FIELDS = "dc.title"
 
 
 class Retriever(RagComponent):
@@ -185,6 +187,7 @@ class Retriever(RagComponent):
         page_span: int,
         score_threshold: Optional[float],
         metadata_filters: Optional[Dict[str, Any]],
+        title_lookup: bool = False,
     ) -> Tuple[
         Dict[str, Any],
         List[Dict[str, Any]],
@@ -205,7 +208,11 @@ class Retriever(RagComponent):
         lexical_response = self.solr_service.keyword_search(
             query=user_query,
             num_results=lexical_limit,
-            query_fields=retrieval.solr_bm25_query_fields,
+            query_fields=(
+                _TITLE_QUERY_FIELDS
+                if title_lookup
+                else retrieval.solr_bm25_query_fields
+            ),
             metadata_filters=metadata_filters,
         )
         lexical_results = lexical_response.get("results") or []
@@ -225,9 +232,10 @@ class Retriever(RagComponent):
         arms["lexical"]["saturated"] = lexical_num_found > len(lexical_results)
 
         logger.info(
-            "Hybrid search returned %d vector chunks and %d lexical Items",
+            "Hybrid search returned %d vector chunks and %d lexical Items%s",
             dense_returned,
             len(lexical_results),
+            " from title lookup" if title_lookup else "",
         )
         return vector_results, lexical_results, lexical_num_found, arms
 
@@ -235,6 +243,8 @@ class Retriever(RagComponent):
         self,
         vector_results: Dict[str, Any],
         lexical_results: List[Dict[str, Any]],
+        *,
+        apply_lexical_score_ratio: bool = True,
     ) -> Tuple[
         List[str],
         Dict[str, float],
@@ -285,7 +295,12 @@ class Retriever(RagComponent):
 
         minimum_ratio = retrieval.hybrid_bm25_min_score_ratio
         gated_lexical = lexical_results
-        if minimum_ratio and minimum_ratio > 0 and lexical_results:
+        if (
+            apply_lexical_score_ratio
+            and minimum_ratio
+            and minimum_ratio > 0
+            and lexical_results
+        ):
             top_score = max(float(row.get("score", 0.0)) for row in lexical_results)
             minimum_score = top_score * minimum_ratio
             gated_lexical = [
@@ -362,6 +377,7 @@ class Retriever(RagComponent):
         parent_to_chunks: Dict[str, List[int]],
         lexical_parent_ids: Set[str],
         vector_results: Dict[str, Any],
+        lexical_only_cap: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Set[str], bool]:
         retrieval = self._config.retrieval
         lexical_only = [
@@ -369,7 +385,11 @@ class Retriever(RagComponent):
             for parent_id in ranked_parent_ids
             if parent_id not in parent_to_chunks
         ]
-        lexical_cap = int(retrieval.bm25_only_parent_cap)
+        lexical_cap = int(
+            retrieval.bm25_only_parent_cap
+            if lexical_only_cap is None
+            else lexical_only_cap
+        )
         lexical_was_capped = lexical_cap > 0 and len(lexical_only) > lexical_cap
         if lexical_cap > 0:
             lexical_only = lexical_only[:lexical_cap]
@@ -496,6 +516,7 @@ class Retriever(RagComponent):
         offset: int = 0,
         score_threshold: Optional[float] = None,
         metadata_filters: Optional[Dict[str, Any]] = None,
+        title_lookup: bool = False,
     ) -> Dict[str, Any]:
         capacity = self._result_window_capacity()
         (
@@ -509,19 +530,35 @@ class Retriever(RagComponent):
             page_span=capacity,
             score_threshold=score_threshold,
             metadata_filters=metadata_filters,
+            title_lookup=title_lookup,
         )
         (
             ranked_parents,
             rrf_scores,
             parent_to_chunks,
             parent_evidence,
-        ) = self._rank_parents(vector_results, lexical_results)
+        ) = self._rank_parents(
+            vector_results,
+            lexical_results,
+            apply_lexical_score_ratio=not title_lookup,
+        )
 
         lexical_parent_ids = {
             row["parent_id"]
             for row in parent_evidence
             if "lexical" in row["arms"]
         }
+        if title_lookup:
+            ranked_parents = [
+                parent_id
+                for parent_id in ranked_parents
+                if parent_id in lexical_parent_ids
+            ]
+            parent_evidence = [
+                row
+                for row in parent_evidence
+                if row["parent_id"] in lexical_parent_ids
+            ]
         materialized, unavailable, lexical_was_capped = (
             self._materialize_parent_window(
                 ranked_parent_ids=ranked_parents,
@@ -529,6 +566,7 @@ class Retriever(RagComponent):
                 parent_to_chunks=parent_to_chunks,
                 lexical_parent_ids=lexical_parent_ids,
                 vector_results=vector_results,
+                lexical_only_cap=capacity if title_lookup else None,
             )
         )
 
@@ -554,20 +592,25 @@ class Retriever(RagComponent):
 
         window_was_truncated = len(materialized) > capacity
         result_window = materialized[:capacity]
+        retrieval_arm_error = (
+            arms["lexical"].get("status") == "error"
+            if title_lookup
+            else any(arm.get("status") == "error" for arm in arms.values())
+        )
         approximate = bool(
-            arms["dense"].get("saturated")
+            (arms["dense"].get("saturated") and not title_lookup)
             or arms["lexical"].get("saturated")
             or lexical_was_capped
             or unavailable
             or window_was_truncated
-            or any(arm.get("status") == "error" for arm in arms.values())
+            or retrieval_arm_error
         )
 
         parent_page = result_window[offset : offset + n_results]
         served_parent_ids = [parent["parent_id"] for parent in parent_page]
         documents, scores, metadatas, ids = self._flatten_parent_page(parent_page)
         retrieval_evidence = {
-            "mode": "hybrid",
+            "mode": SEARCH_MODE_TITLE_LOOKUP if title_lookup else "hybrid",
             "arms": arms,
             "parents": self._window_evidence(parent_evidence, result_window),
             "served_parent_ids": served_parent_ids,

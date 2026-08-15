@@ -5,6 +5,8 @@ import math
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from config.search_modes import SEARCH_MODE_TITLE_LOOKUP
+
 
 _VALID_ARM_STATES = {"ok", "zero_hits", "error", "not_run"}
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
@@ -465,6 +467,21 @@ def evaluate_gate_evidence(
                 matched_parent_count=len(parents),
             )
         return decision("refuse", "filter_only_zero_hits")
+
+    if mode == SEARCH_MODE_TITLE_LOOKUP:
+        lexical_status = (arms.get("lexical") or {}).get("status")
+        if lexical_status in {"error", "not_run"}:
+            return decision(
+                "retrieval_error",
+                "title_lookup_lexical_arm_unavailable",
+            )
+        if parents:
+            return decision(
+                "accept",
+                "title_lookup_match",
+                matched_parent_count=len(parents),
+            )
+        return decision("refuse", "title_lookup_zero_hits")
 
     if not parents:
         if error_arms:

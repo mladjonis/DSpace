@@ -156,6 +156,26 @@ def query_no_results_response(
     )
 
 
+def query_title_no_results_response(
+    user_query: str,
+    page: int,
+    page_size: int,
+) -> ChatResponse:
+    return build_chat_response(
+        user_query=user_query,
+        page=page,
+        page_size=page_size,
+        response=(
+            "I couldn't find a repository item with a title matching your "
+            "request. You can rephrase the title or ask me to search for "
+            "related works instead."
+        ),
+        no_answer=True,
+        total_results=0,
+        has_more=False,
+    )
+
+
 def query_low_confidence_response(
     *,
     user_query: str,

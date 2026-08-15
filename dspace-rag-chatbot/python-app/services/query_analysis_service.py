@@ -6,6 +6,11 @@ from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 from config import AppConfig, FieldsConfig
+from config.search_modes import (
+    SEARCH_MODE_SEMANTIC,
+    SEARCH_MODE_TITLE_LOOKUP,
+    VALID_SEARCH_MODES,
+)
 from services.cache_service import CacheService
 from services.filter_normalization import DATE_FILTER_FIELDS
 from services.openai_service import OpenAIService
@@ -46,28 +51,34 @@ class QueryAnalysisService:
 
     def _build_system_prompt(self) -> str:
         examples = [
-            """Q: "Can you provide a summary of the key findings from the study on H5N1 influenza,
+            f"""Q: "Can you provide a summary of the key findings from the study on H5N1 influenza,
 focusing on the methodology used and significant results related to viral load and
 cytokine responses?"
-A: {"filters": {}, "retrieval_query": "H5N1 influenza viral load cytokine responses", "confidence": 0.95}"""
+A: {{"filters": {{}}, "retrieval_query": "H5N1 influenza viral load cytokine responses", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}""",
+            f"""Q: "Find the paper titled ‘Influenza A H5N1 and HIV co-infection: case report’."
+A: {{"filters": {{}}, "retrieval_query": "Influenza A H5N1 and HIV co-infection case report", "search_mode": "{SEARCH_MODE_TITLE_LOOKUP}", "confidence": 0.95}}""",
+            f"""Q: "There was a review with ‘eye’ and ‘cytokine storm’ in the name—can you locate it?"
+A: {{"filters": {{}}, "retrieval_query": "eye cytokine storm", "search_mode": "{SEARCH_MODE_TITLE_LOOKUP}", "confidence": 0.95}}""",
+            f"""Q: "Influenza A H5N1 and HIV co-infection: case report"
+A: {{"filters": {{}}, "retrieval_query": "Influenza A H5N1 and HIV co-infection case report", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}""",
         ]
         allowed_fields = set(self.query_analysis_filter_fields)
         if "author" in allowed_fields:
             examples.extend(
                 [
-                    """Q: "Tell me about What It’s Worth by Cherie Stueve."
-A: {"filters": {"author": "Cherie Stueve"}, "retrieval_query": "What It’s Worth", "confidence": 0.95}""",
-                    """Q: "papers written by Eve Marder"
-A: {"filters": {"author": "Eve Marder"}, "retrieval_query": "", "confidence": 0.95}""",
+                    f"""Q: "Tell me about What It’s Worth by Cherie Stueve."
+A: {{"filters": {{"author": "Cherie Stueve"}}, "retrieval_query": "What It’s Worth", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}""",
+                    f"""Q: "papers written by Eve Marder"
+A: {{"filters": {{"author": "Eve Marder"}}, "retrieval_query": "", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}""",
                 ]
             )
         if "dc.language" in allowed_fields:
             examples.append(
-                """Language-intent contrast:
+                f"""Language-intent contrast:
 Q: "studies of Vietnamese children"
-A: {"filters": {}, "retrieval_query": "Vietnamese children", "confidence": 0.95}
+A: {{"filters": {{}}, "retrieval_query": "Vietnamese children", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}
 Q: "dengue studies written in Vietnamese"
-A: {"filters": {"dc.language": "Vietnamese"}, "retrieval_query": "dengue", "confidence": 0.95}"""
+A: {{"filters": {{"dc.language": "Vietnamese"}}, "retrieval_query": "dengue", "search_mode": "{SEARCH_MODE_SEMANTIC}", "confidence": 0.95}}"""
             )
         examples_text = "\n\n".join(examples)
 
@@ -93,6 +104,10 @@ RULES:
    fields combine with AND. Publication-date ranges use {{"from": "...", "to": "..."}}.
 7. confidence is between 0 and 1. Use a value below 0.6 when the analysis is uncertain so
    the application can safely fall back to the original request.
+8. Set search_mode to {SEARCH_MODE_TITLE_LOOKUP} only when the user explicitly constrains the supplied
+   words or phrase to the document title or name. This includes incomplete remembered
+   titles in any language. Keep the title words in retrieval_query; never emit a title
+   metadata filter. A bare pasted title or a request about a topic uses {SEARCH_MODE_SEMANTIC}.
 
 EXAMPLES:
 {examples_text}
@@ -101,6 +116,7 @@ OUTPUT:
 {{
     "filters": {{}},
     "retrieval_query": "substantive topic without accepted filter constraints",
+    "search_mode": "{SEARCH_MODE_SEMANTIC}",
     "confidence": 0.95
 }}"""
 
@@ -124,6 +140,7 @@ OUTPUT:
         fallback: Dict[str, Any] = {
             "filters": {},
             "retrieval_query": retrieval_query,
+            "search_mode": SEARCH_MODE_SEMANTIC,
             "confidence": confidence,
         }
         if error is not None:
@@ -136,6 +153,7 @@ OUTPUT:
             return {
                 "filters": {},
                 "retrieval_query": "",
+                "search_mode": SEARCH_MODE_SEMANTIC,
                 "confidence": 1.0,
                 "edge_case": "empty_query",
             }
@@ -273,8 +291,28 @@ OUTPUT:
             )
         retrieval_query = raw_retrieval_query.strip()
 
+        raw_search_mode = result.get("search_mode", SEARCH_MODE_SEMANTIC)
+        search_mode = (
+            raw_search_mode
+            if isinstance(raw_search_mode, str)
+            and raw_search_mode in VALID_SEARCH_MODES
+            else SEARCH_MODE_SEMANTIC
+        )
+        if raw_search_mode != search_mode:
+            logger.warning(
+                "Ignoring invalid query-analysis search mode: %r",
+                raw_search_mode,
+            )
+
         if rejected_filter and not valid_filters:
             retrieval_query = original_query
+            search_mode = SEARCH_MODE_SEMANTIC
+        elif rejected_filter and not retrieval_query:
+            retrieval_query = original_query
+            search_mode = SEARCH_MODE_SEMANTIC
+        if search_mode == SEARCH_MODE_TITLE_LOOKUP and not retrieval_query:
+            retrieval_query = original_query
+            search_mode = SEARCH_MODE_SEMANTIC
         if not valid_filters and not retrieval_query:
             return self._fallback_result(
                 original_query,
@@ -284,5 +322,6 @@ OUTPUT:
         return {
             "filters": valid_filters,
             "retrieval_query": retrieval_query,
+            "search_mode": search_mode,
             "confidence": confidence,
         }
