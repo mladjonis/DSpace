@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from copy import deepcopy
+import hashlib
+import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,18 +23,12 @@ from services.rag.retrieval import Retriever
 
 logger = logging.getLogger(__name__)
 
-_DETERMINISTIC_INPUT_MEMO_LIMIT = 512
-
-
 class QueryPipeline(RagComponent):
     _REWRITE_WINDOW = 6
 
     def __init__(self, container: ServiceContainer) -> None:
         super().__init__(container)
         self._retriever = Retriever(container)
-        # TODO: temp fix for pagination issue, because model and qdrant returns sometimes different results
-        self._analysis_memo: Dict[str, Dict[str, Any]] = {}
-        self._embedding_memo: Dict[Tuple[str, str], Tuple[float, ...]] = {}
 
     def _resolve_page_params(
         self, page: int, page_size: Optional[int]
@@ -46,15 +41,6 @@ class QueryPipeline(RagComponent):
         return page_size, offset
 
     def _analyze_query(self, user_query: str) -> Dict[str, Any]:
-        analysis_memo = getattr(self, "_analysis_memo", None)
-        if analysis_memo is None:
-            analysis_memo = {}
-            self._analysis_memo = analysis_memo
-
-        cached = analysis_memo.get(user_query)
-        if cached is not None:
-            return deepcopy(cached)
-
         metadata_filters: Optional[Dict[str, Any]] = None
         retrieval_query = user_query
         search_mode = SEARCH_MODE_SEMANTIC
@@ -81,15 +67,11 @@ class QueryPipeline(RagComponent):
                 search_mode,
             )
 
-        result = {
+        return {
             "metadata_filters": metadata_filters,
             "retrieval_query": retrieval_query,
             "search_mode": search_mode,
         }
-        if len(analysis_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
-            analysis_memo.pop(next(iter(analysis_memo)))
-        analysis_memo[user_query] = deepcopy(result)
-        return result
 
     def _resolve_query_embedding(
         self, retrieval_query: str
@@ -99,31 +81,20 @@ class QueryPipeline(RagComponent):
             if hasattr(self.embedding_service, "cache_tag")
             else None
         )
-        memo_key = (str(embedding_tag or ""), retrieval_query)
-        embedding_memo = getattr(self, "_embedding_memo", None)
-        if embedding_memo is None:
-            embedding_memo = {}
-            self._embedding_memo = embedding_memo
-
-        memoized = embedding_memo.get(memo_key)
-        if memoized is not None:
-            return list(memoized)
-
+        expected_dimension = getattr(
+            self.embedding_service, "embedding_dimension", None
+        )
         query_embedding = self.cache_service.get_embedding(
-            retrieval_query, model_tag=embedding_tag
+            retrieval_query,
+            model_tag=embedding_tag,
+            expected_dimension=expected_dimension,
         )
         if query_embedding:
             logger.debug("Embedding cache hit for: %s.", retrieval_query[:50])
-            if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
-                embedding_memo.pop(next(iter(embedding_memo)))
-            embedding_memo[memo_key] = tuple(query_embedding)
             return query_embedding
 
         query_embedding = self.embedding_service.create_embedding(retrieval_query)
         if query_embedding:
-            if len(embedding_memo) >= _DETERMINISTIC_INPUT_MEMO_LIMIT:
-                embedding_memo.pop(next(iter(embedding_memo)))
-            embedding_memo[memo_key] = tuple(query_embedding)
             self.cache_service.set_embedding(
                 retrieval_query, query_embedding, model_tag=embedding_tag
             )
@@ -316,11 +287,23 @@ class QueryPipeline(RagComponent):
         if page != 1:
             return f"Showing page {page} of results for your query.", []
 
-        response_payload = self.openai_service.generate_rag_response(
+        prepared_request = self.openai_service.build_rag_request(
             query=user_query,
             context_documents=context_docs,
             total_docs_found=total_matching_docs,
         )
+        request_hash = self._hash_answer_request(prepared_request)
+        response_payload = self.cache_service.get_rag_answer(request_hash)
+        answer_cache_hit = response_payload is not None
+        if answer_cache_hit:
+            logger.debug("RAG answer cache hit for request %s", request_hash[:12])
+        else:
+            response_payload = self.openai_service.generate_rag_response(
+                query=user_query,
+                context_documents=context_docs,
+                total_docs_found=total_matching_docs,
+                prepared_request=prepared_request,
+            )
         if not response_payload:
             return None
 
@@ -331,7 +314,28 @@ class QueryPipeline(RagComponent):
             response = response_payload
             citations = []
 
+        if not isinstance(response, str) or not response.strip():
+            return None
+        if not isinstance(citations, list):
+            citations = []
+
+        if not answer_cache_hit:
+            self.cache_service.set_rag_answer(
+                request_hash,
+                {"answer": response, "citations": citations},
+            )
+
         return response, citations
+
+    def _hash_answer_request(self, request: Dict[str, Any]) -> str:
+        request_json = json.dumps(
+            request,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(request_json.encode("utf-8")).hexdigest()
 
     def _evaluate_gate(
         self,
@@ -509,18 +513,6 @@ class QueryPipeline(RagComponent):
             return user_turns[0]["content"]
 
         window = messages[-self._REWRITE_WINDOW :]
-        cache_key_basis = "\n".join(
-            f"{m.get('role', '')}:{m.get('content', '')}" for m in window
-        )
-
-        model_tag = f"chat-rewrite-{self._config.llm.openai_query_analysis_model}"
-        if self.cache_service and hasattr(self.cache_service, "get_query_analysis"):
-            cached = self.cache_service.get_query_analysis(
-                cache_key_basis, model_tag=model_tag
-            )
-            if cached and cached.get("rewrite"):
-                return str(cached["rewrite"])
-
         system_prompt = (
             "You rewrite the latest user message in a multi-turn chat as a "
             "standalone search query. Use the conversation history only to "
@@ -532,13 +524,36 @@ class QueryPipeline(RagComponent):
             "it unchanged."
         )
 
+        normalized_history = [
+            {
+                "role": str(message.get("role", "")),
+                "content": str(message.get("content", "")),
+            }
+            for message in window
+        ]
+        history_json = json.dumps(
+            normalized_history,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        prompt_fingerprint = hashlib.sha256(
+            system_prompt.encode("utf-8")
+        ).hexdigest()[:16]
+        model_tag = (
+            f"chat-rewrite-{self._config.llm.openai_query_analysis_model}-"
+            f"w{self._REWRITE_WINDOW}-{prompt_fingerprint}"
+        )
+        cached = self.cache_service.get_chat_rewrite(
+            history_json, model_tag=model_tag
+        )
+        if cached is not None:
+            return cached
+
         chat_messages: List[Dict[str, str]] = [
             {"role": "system", "content": system_prompt}
         ]
-        chat_messages.extend(
-            {"role": m.get("role", "user"), "content": m.get("content", "")}
-            for m in window
-        )
+        chat_messages.extend(normalized_history)
         chat_messages.append(
             {
                 "role": "user",
@@ -561,10 +576,9 @@ class QueryPipeline(RagComponent):
         if not rewritten:
             return user_turns[-1]["content"]
 
-        if self.cache_service and hasattr(self.cache_service, "set_query_analysis"):
-            self.cache_service.set_query_analysis(
-                cache_key_basis, {"rewrite": rewritten}, model_tag=model_tag
-            )
+        self.cache_service.set_chat_rewrite(
+            history_json, rewritten, model_tag=model_tag
+        )
 
         logger.info(
             "Multi-turn rewrite: %r -> %r", user_turns[-1]["content"], rewritten

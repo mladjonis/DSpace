@@ -132,11 +132,21 @@ class EmbeddingInfo(_ResponseModel):
     dimension: Optional[int] = None
 
 
+class CacheMetricCounters(_ResponseModel):
+    hits: int = Field(default=0, ge=0)
+    misses: int = Field(default=0, ge=0)
+    writes: int = Field(default=0, ge=0)
+    errors: int = Field(default=0, ge=0)
+
+
 class CacheInfo(_ResponseModel):
     enabled: bool
     connected: bool = False
     host: Optional[str] = None
     port: Optional[int] = None
+    namespace: Optional[str] = None
+    last_error: Optional[str] = None
+    metrics: Dict[str, CacheMetricCounters] = Field(default_factory=dict)
 
 
 class SolrInfo(_ResponseModel):
@@ -180,5 +190,6 @@ __all__ = [
     "VectorDBStats",
     "EmbeddingInfo",
     "CacheInfo",
+    "CacheMetricCounters",
     "SolrInfo",
 ]

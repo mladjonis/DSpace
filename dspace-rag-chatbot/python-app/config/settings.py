@@ -232,11 +232,14 @@ class StorageConfig(BaseSettings):
     redis_port: int = Field(default=6379, alias="REDIS_PORT")
     redis_db: int = Field(default=0, alias="REDIS_DB")
     redis_password: Optional[str] = Field(default=None, alias="REDIS_PASSWORD")
+    redis_max_attempts: int = Field(default=3, alias="REDIS_MAX_ATTEMPTS")
+    cache_namespace: str = Field(default="dspace-rag-namespace", alias="CACHE_NAMESPACE")
     cache_ttl_query_analysis: int = Field(
         default=3600, alias="CACHE_TTL_QUERY_ANALYSIS"
     )
     cache_ttl_embedding: int = Field(default=3600, alias="CACHE_TTL_EMBEDDING")
     cache_ttl_chat_rewrite: int = Field(default=3600, alias="CACHE_TTL_CHAT_REWRITE")
+    cache_ttl_rag_answer: int = Field(default=3600, alias="CACHE_TTL_RAG_ANSWER")
 
     last_indexed_key: str = Field(
         default="rag:last_indexed_at", alias="LAST_INDEXED_KEY"

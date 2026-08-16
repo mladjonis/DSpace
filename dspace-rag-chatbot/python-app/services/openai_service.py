@@ -113,11 +113,11 @@ class OpenAIService:
             logger.error("Unexpected error in chat completion: %s", e, exc_info=True)
             return None
     
-    def generate_rag_response(self,
-                            query: str,
-                            context_documents: List[Dict[str, Any]],
-                            max_context_tokens: Optional[int] = None,
-                            total_docs_found: Optional[int] = None):
+    def build_rag_request(self,
+                          query: str,
+                          context_documents: List[Dict[str, Any]],
+                          max_context_tokens: Optional[int] = None,
+                          total_docs_found: Optional[int] = None) -> Dict[str, Any]:
         if max_context_tokens is None:
             max_context_tokens = self._config.llm.max_context_tokens
 
@@ -300,7 +300,34 @@ class OpenAIService:
             {"role": "user", "content": user_message},
         ]
 
-        if structured:
+        return {
+            "messages": messages,
+            "model": getattr(self, "chat_model", ""),
+            "temperature": getattr(
+                self,
+                "temperature",
+                getattr(self._config.llm, "temperature", 0.3),
+            ),
+            "structured": structured,
+            "max_tokens": 800 if structured else None,
+        }
+
+    def generate_rag_response(
+        self,
+        query: str,
+        context_documents: List[Dict[str, Any]],
+        max_context_tokens: Optional[int] = None,
+        total_docs_found: Optional[int] = None,
+        prepared_request: Optional[Dict[str, Any]] = None,
+    ):
+        request = prepared_request or self.build_rag_request(
+            query=query,
+            context_documents=context_documents,
+            max_context_tokens=max_context_tokens,
+            total_docs_found=total_docs_found,
+        )
+        messages = request["messages"]
+        if request.get("structured"):
             return self._structured_chat_completion(messages)
         return self.chat_completion(messages)
 
