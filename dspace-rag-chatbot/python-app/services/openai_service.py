@@ -135,10 +135,15 @@ class OpenAIService:
             
             doc_str = f"Document {i+1}:\n"
             
-            # TODO: check if this is true or even needed
-            # Add structured fields if available
-            if 'title' in doc:
-                doc_str += f"Title: {doc['title']}\n"
+            title = (
+                doc.get('title')
+                or doc_metadata.get('dc.title')
+                or doc_metadata.get('title')
+            )
+            if title:
+                if isinstance(title, list):
+                    title = " ".join(str(value) for value in title if value)
+                doc_str += f"Title: {title}\n"
             if 'description' in doc:
                 doc_str += f"Description: {doc['description']}\n"
             
@@ -148,7 +153,7 @@ class OpenAIService:
                 for key, value in doc_metadata.items():
                     # TODO: check if fields are indeed up to date
                     # skip already shown fields and internal fields
-                    if key not in ['solr_id', 'title', 'description', 'fulltext_preview', 
+                    if key not in ['solr_id', 'title', 'dc.title', 'description', 'fulltext_preview',
                                   'chunk_index', 'total_chunks', 'parent_doc_id', 'is_first_chunk'] and value:
                         metadata_str += f"{key}: {value}\n"
                 
@@ -251,9 +256,11 @@ class OpenAIService:
             "RESPONSE GUIDELINES:\n"
             "1. For any query, summarize the relevant documents found in the context.\n"
             "2. Include key metadata: titles, authors, dates, and brief content summaries.\n"
-            "3. Cite document numbers (Document 1, Document 2, etc.) when referencing "
-            "specific content.\n"
-            "4. Keep responses concise and focused on the retrieved documents.\n"
+            "3. Refer to sources by their titles, shortened only when necessary while "
+            "remaining unambiguous; include the publication year when available. Never "
+            "use internal labels such as 'Document 1' in the answer.\n"
+            "4. Give a concise but substantive synthesis, usually 4-7 sentences, and "
+            "focus on the retrieved documents.\n"
             "5. If the context is empty or nothing matches, say so plainly.\n"
             "6. The TOTAL number of matching documents is surfaced separately in the API "
             "response; you do not need to state it. If you choose to reference it, use the "
@@ -265,9 +272,9 @@ class OpenAIService:
             "Return a JSON object with this exact shape (no markdown fences, "
             "no prose outside the JSON):\n"
             '{\n'
-            '  "answer": "2-4 sentence natural-language summary referencing Document N",\n'
+            '  "answer": "4-7 sentence natural-language synthesis referencing sources by title",\n'
             '  "citations": [\n'
-            '    {"document_index": 1, "quote": "exact passage from Document 1 used"},\n'
+            '    {"document_index": 1, "quote": "exact supporting passage from that source"},\n'
             '    ...\n'
             '  ],\n'
             '  "clarification_needed": null\n'
@@ -306,7 +313,7 @@ class OpenAIService:
                 messages=messages,
                 temperature=self.temperature,
                 response_format={"type": "json_object"},
-                max_tokens=512,
+                max_tokens=800,
             )
             raw = response.choices[0].message.content or ""
         except OpenAIError as e:
